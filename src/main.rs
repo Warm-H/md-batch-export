@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
+/// 窗口标题/弹窗标题：名字不带 Typora 打头，同时明确"非官方"，避免被当成官方出品
+const APP_TITLE: &str = "Markdown 批量导出（Typora 版 · 非官方）";
+
 
 // ---------------- 窗口圆角 ----------------
 #[repr(C)]
@@ -2017,6 +2020,14 @@ fn main() {
         let p = util::work_dir().join("crash.log");
         let _ = std::fs::write(&p, format!("{}\n{}\n\n", util::now_full(), info));
     }));
+    // 旧版本（2.0.0）会把调试端口永久写进 Typora 配置、从不还原；启动时清一次
+    if let Some(msg) = engine::cleanup_legacy_injection() {
+        let _ = std::fs::write(
+            util::work_dir().join("last_cleanup.txt"),
+            format!("{}\n{}\n", util::now_full(), msg),
+        );
+        eprintln!("{}", msg);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--cli") {
         run_cli(&args);
@@ -2026,7 +2037,7 @@ fn main() {
     if !single_instance() {
         say_box(
             "程序已经开着呢，不要在任务栏里点两次。\n\n（如果窗口看不见，检查一下是不是被最小化或挡在别的窗口后面）",
-            "Typora 批量导出",
+            APP_TITLE,
         );
         return;
     }
@@ -2041,12 +2052,12 @@ fn main() {
                 width: 64,
                 height: 64,
             })
-            .with_title("Typora 批量导出"),
+            .with_title(APP_TITLE),
         persist_window: false,
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "Typora 批量导出",
+        APP_TITLE,
         opt,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     ) {
@@ -2054,8 +2065,17 @@ fn main() {
         let _ = std::fs::write(&p, format!("{}\n图形界面启动失败：{}\n\n", util::now_full(), e));
         say_box(
             &format!("窗口没能创建出来：\n\n{}", e),
-            "Typora 批量导出",
+            APP_TITLE,
         );
+    }
+    // 关窗口退出时也还原一次：即使任务跑到一半被关，也不给用户留一个常驻的调试端口
+    if let Some(msg) = engine::restore_debug_flag() {
+        if !msg.contains("无需还原") {
+            let _ = std::fs::write(
+                util::work_dir().join("last_cleanup.txt"),
+                format!("{}\n{}\n", util::now_full(), msg),
+            );
+        }
     }
 }
 

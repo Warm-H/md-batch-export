@@ -1,10 +1,11 @@
-# Typora 批量导出（非官方 / Unofficial）
+# Markdown 批量导出（Typora 版，非官方）
 
 把一个目录里所有 `.md` 逐个用 **本机已安装的 Typora** 打开并导出为 PDF / HTML，附带整理、检查工具。
 
 > ### 免责声明（请先读）
 >
 > - 本项目是**第三方个人工具**，与 Typora 官方（typora.io）**没有任何关系**，未获其授权或背书。
+>   仓库名里的 `typora` 只表示"给 Typora 用的"，不代表官方出品。
 > - 仓库**不包含、不分发** Typora 本体、安装包、主题、字体或任何授权码（License Key）。
 >   使用前请自行购买并安装正版 Typora：<https://typora.io>
 > - 请勿用本项目规避试用期或授权限制。程序只做"代替你手点菜单"这件事，
@@ -14,6 +15,14 @@
 > - 使用本项目的风险由使用者自行承担。
 
 ---
+
+## 先说风险（这条最要紧）
+
+- **会关闭 / 重启 Typora。** 程序需要 Typora 带着调试端口运行，所以会请当前实例正常退出；
+  只有它 8 秒内不响应时才强制结束——**那一下会丢掉 Typora 里未保存的改动**。开始前请先保存手头文档。
+- **调试端口是临时的。** 注入前会记录原值并做一份带时间戳的备份，跑完（或下次启动）自动还原；
+  中途崩溃留下的注入也由下次启动清理，不会让 Typora 永久挂着一个无认证的调试端口。
+- **复用的实例不动。** 如果你本来就开着 Typora 且已经开了调试端口，程序只连上去用，结束时不会替你关窗口。
 
 ## 功能
 
@@ -37,16 +46,31 @@
 
 ## 原理与风险
 
-1. 读 `%APPDATA%\Typora\conf\conf.user.json`，确保里面有
-   `"flags": [["remote-debugging-port", "9222"]]`（没有就写入，并备份原文件对应的键）。
-   这是 Electron/Chromium 自带的调试开关，不是破解，也不改动 Typora 的任何文件或二进制。
+1. 读 `%APPDATA%\Typora\conf\conf.user.json`，确保 `flags` 里有
+   `["remote-debugging-port", "9222"]`。没有就**临时写入**，同时记下原值（旁注文件
+   `conf.user.json.typora-rust-orig`）并做唯一命名备份（`conf.user.json.bak-typora-rust-<时间戳>`），
+   跑完调用 `restore_debug_flag()` 把这一项删掉或还原成你原来的值；写回是**文本级最小改动**，
+   `flags` 那一行后面的注释不会被吃掉。
+   （顺带说明：实测 Typora **不认**命令行里的 `--remote-debugging-port`，传了也不开端口，所以只能走配置。）
 2. 用 `ClientCommand.openWithPath()` 切文档、`ClientCommand.export({type, path, overwrite})` 触发导出、
    `ClientCommand.close()` 收尾 —— 这些是 Typora 渲染进程里的**内部命令**，不是公开 API。
+   `close()` 只发给本程序自己拉起来的实例。
 3. 导出前后读 `document` 的图片状态（`img.complete / naturalWidth`），确保"图片都加载出来了"才导出。
+4. 关 Typora 分两步：`taskkill`（不带 `/F`，等于发 WM_CLOSE 让它自己处理未保存内容）→ 等 8 秒 →
+   仍在且确认要关，才 `/F` 强制结束，并在日志里写明"未保存的改动会丢失"。
+5. 端口上到底是谁：先 `GetExtendedTcpTable` 查监听该端口的 PID，再用 `QueryFullProcessImageNameW`
+   取映像名，**确认是 `Typora.exe` 才算数**；查不到 PID 才退回看 `/json/version` 的 User-Agent。
+   这样不会把别的 Electron 应用（VS Code、微信开发者工具之类）误认成 Typora 然后关掉。
 
 也就是说：**不反编译、不修改 Typora 二进制、不碰授权校验**，只是借用它自己的调试接口点菜单。
 即便如此，调用未公开接口仍可能与你所在地区的法律或 Typora EULA 的理解有出入，
 以及随时可能被 Typora 的下一个版本改掉。介意的话请只用 Typora 自带的导出。
+
+## 数据与隐私
+
+- 程序**不联网**，不上传任何文档；全部处理都在本机完成。
+- 运行日志与报告写在 `%LOCALAPPDATA%\TyporaBatchExportRS\logs`。
+- 改过 Typora 配置的话，备份就放在 `%APPDATA%\Typora\conf\` 下，文件名见上。
 
 ## 构建（Windows / MSVC）
 
@@ -85,9 +109,14 @@ typora_batch.exe --cli --organize fiximg --folder "D:\docs" [--dry-run]   # 不�
 
 - 本仓库代码：**MIT**，见 [LICENSE](LICENSE)。
 - 静态链接的第三方 crate（eframe/egui、serde、chrono、regex、rfd、windows-sys 等，均为 MIT / Apache-2.0 等宽松许可）
-  以及 egui 内置的 OFL 字体，声明与许可证原文见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+  见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+- **字体**：egui 的默认字体包 `epaint_default_fonts` 会把 Ubuntu-Light、NotoEmoji、Hack、emoji-icon-font
+  静态编进 exe。因此 `THIRD_PARTY_LICENSES.md` 文末附了 SIL OFL 1.1、Ubuntu Font Licence 1.0、
+  Hack（MIT + Bitstream Vera）、emoji-icon-font（MIT）的许可证全文——**分发编译好的 exe 时请连同该文件一起提供**，
+  这是 OFL/UFL 的保留声明要求。
 
 ## 商标
 
 "Typora" 是 Typora 开发方的商标。本项目仅在**说明用途**（"用于 Typora 的批量导出工具"）范围内提及该名称，
-不使用其 Logo 作为项目标识，也不表示任何官方关联。
+不使用其 Logo 作为项目标识（图标是自己画的橙色圆角方块 + 白色字母 T），也不表示任何官方关联。
+如商标持有人认为仓库名造成混淆，可随时改名。

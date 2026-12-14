@@ -1,5 +1,5 @@
 //! 批量导出任务：预扫描 → 逐个导出 → 断点续跑 → 报告。
-use crate::engine::{check_html, check_pdf, ensure_debug_flag, prepare_port, Engine, EngineError, Logger};
+use crate::engine::{check_html, check_pdf, prepare_port, Engine, EngineError, Logger};
 use crate::util::*;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-pub const APP_NAME: &str = "Typora 批量导出";
+pub const APP_NAME: &str = "Markdown 批量导出（Typora 版，非官方）";
 pub const APP_VER: &str = "2.0 (Rust)";
 
 pub type Emit = Arc<dyn Fn(Event) + Send + Sync>;
@@ -425,11 +425,16 @@ pub fn run(cfg: JobCfg, cancel: Arc<AtomicBool>, emit: Emit) {
         ));
         resume = Some(r);
 
-        let port = prepare_port();
-        let (_changed, note) = ensure_debug_flag(port);
-        log(&format!("配置检查：{}", note));
-        if !note.starts_with("配置已包含") && !note.starts_with("已向") {
-            log("⚠ 无法确认调试端口，若导出失败请检查配置文件");
+        // 上次异常退出可能把端口留在配置里，先还原（正常退出的不会有残留）
+        if let Some(msg) = crate::engine::restore_debug_flag() {
+            log(&format!("配置还原：{}", msg));
+        }
+        // 用户自己配过端口就沿用；没有才挑一个
+        let port = crate::engine::conf_debug_port().unwrap_or_else(prepare_port);
+        let (_changed, note) = crate::engine::ensure_debug_flag(port);
+        log(&format!("调试端口：{}", note));
+        if !note.starts_with("配置已包含") && !note.starts_with("已临时写入") {
+            log("⚠ 无法写入调试端口，若导出失败请检查 Typora 配置文件");
         }
 
         let mut eng = make_engine(&cfg, port, &cancel, &logger);
@@ -612,6 +617,10 @@ pub fn run(cfg: JobCfg, cancel: Arc<AtomicBool>, emit: Emit) {
 
     if let Some(mut eng) = engine.take() {
         eng.shutdown();
+    }
+    // 万一中途临时改过配置（命令行开关被忽略时的退路），收尾还原
+    if let Some(msg) = crate::engine::restore_debug_flag() {
+        log(&format!("配置还原：{}", msg));
     }
     if let Err(e) = result {
         log(&format!("任务中断：{}", e));

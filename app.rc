@@ -12,11 +12,11 @@ BEGIN
   BEGIN
     BLOCK "040904b0"
     BEGIN
-      VALUE "FileDescription", "Typora 批量导出"
+      VALUE "FileDescription", "Markdown 批量导出（Typora 版，非官方）"
       VALUE "FileVersion", "2.0.0.0"
       VALUE "InternalName", "typora_batch"
       VALUE "OriginalFilename", "Typora批量导出Rust版.exe"
-      VALUE "ProductName", "Typora 批量导出 Rust 版"
+      VALUE "ProductName", "Markdown 批量导出（Typora 版，非官方）"
       VALUE "ProductVersion", "2.0.0.0"
     END
   END

@@ -2,7 +2,6 @@
 use crate::cdp::{cdp_alive, list_pages, Cdp};
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Write as _;
 use std::net::TcpListener;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -229,7 +228,159 @@ pub fn read_conf_flags(text: &str) -> Vec<Value> {
     }
 }
 
-/// 保证配置文件里有 remote-debugging-port=<port>，返回 (是否改动, 说明)
+// ---------------- 调试端口注入（用完还原） ----------------
+const FLAG_NAME: &str = "remote-debugging-port";
+
+/// 旁注文件：记录"这一项原本是什么"，退出或下次启动时按它还原。
+/// 内容为原端口值；`ABSENT` 表示原本没有这一项。
+fn orig_sidecar() -> PathBuf {
+    let mut s = conf_path().into_os_string();
+    s.push(".typora-rust-orig");
+    PathBuf::from(s)
+}
+
+fn flag_index(flags: &[Value]) -> Option<usize> {
+    flags
+        .iter()
+        .position(|f| f.get(0).and_then(|x| x.as_str()) == Some(FLAG_NAME))
+}
+
+fn flag_value(flags: &[Value]) -> String {
+    flag_index(flags)
+        .and_then(|i| flags[i].get(1).and_then(|x| x.as_str()))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// flags 数组里那一项自己的 `[ ... ]` 文本范围（不含前后逗号）
+fn entry_span(text: &str, a: usize, b: usize) -> Option<(usize, usize)> {
+    let p = text[a..b].find(&format!("\"{}\"", FLAG_NAME))? + a;
+    let start = text[..p].rfind('[')?;
+    if start < a {
+        return None;
+    }
+    let bs = text.as_bytes();
+    let (mut depth, mut in_str, mut esc) = (0i32, false, false);
+    for k in start..b {
+        let c = bs[k] as char;
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+        } else if c == '"' {
+            in_str = true;
+        } else if c == '[' {
+            depth += 1;
+        } else if c == ']' {
+            depth -= 1;
+            if depth == 0 {
+                return Some((start, k + 1));
+            }
+        }
+    }
+    None
+}
+
+/// 只动这一项的文本级改动，其余字节（含 JSONC 注释）原样保留。
+/// `port = None` 表示把这一项删掉。
+fn patch_flag(text: &str, port: Option<&str>) -> Option<String> {
+    let (a, b) = flags_span(text)?;
+    let entry = entry_span(text, a, b);
+    match (entry, port) {
+        (Some((s, e)), None) => {
+            let bs = text.as_bytes();
+            let (mut ds, mut de) = (s, e);
+            // 优先吞掉前面的逗号；是第一项就吞后面的逗号
+            let mut i = s;
+            while i > a && (bs[i - 1] as char).is_whitespace() {
+                i -= 1;
+            }
+            if i > a && bs[i - 1] == b',' {
+                ds = i - 1;
+            } else {
+                let mut j = e;
+                while j < b && (bs[j] as char).is_whitespace() {
+                    j += 1;
+                }
+                if j < b && bs[j] == b',' {
+                    de = j + 1;
+                }
+            }
+            Some(format!("{}{}", &text[..ds], &text[de..]))
+        }
+        (Some((s, e)), Some(p)) => {
+            let seg = &text[s..e];
+            let q1 = seg.find('"')?;
+            let q2 = seg[q1 + 1..].find('"')? + q1 + 1; // 名字的收尾引号
+            let q3 = seg[q2 + 1..].find('"')? + q2 + 1; // 值的起始引号
+            let q4 = seg[q3 + 1..].find('"')? + q3 + 1; // 值的收尾引号
+            // 名字与值之间只能是空白和逗号，否则说明结构不常见，交给回退分支
+            if !seg[q2 + 1..q3].chars().all(|c| c.is_whitespace() || c == ',') {
+                return None;
+            }
+            Some(format!("{}\"{}\"{}", &text[..s + q3 + 1], p, &text[s + q4..]))
+        }
+        (None, None) => Some(text.to_string()),
+        (None, Some(p)) => {
+            let bs = text.as_bytes();
+            let close = b - 1;
+            let mut k = close;
+            while k > a + 1 && (bs[k - 1] as char).is_whitespace() {
+                k -= 1;
+            }
+            if k == a + 1 {
+                Some(format!(
+                    "{}[\"{}\", \"{}\"]{}",
+                    &text[..a + 1],
+                    FLAG_NAME,
+                    p,
+                    &text[a + 1..]
+                ))
+            } else {
+                let sep = if bs[k - 1] == b',' { "" } else { "," };
+                Some(format!(
+                    "{}{}[\"{}\", \"{}\"]{}",
+                    &text[..k],
+                    sep,
+                    FLAG_NAME,
+                    p,
+                    &text[k..]
+                ))
+            }
+        }
+    }
+}
+
+/// 备份只有几 KB，但别无限堆：只留最近 3 份
+fn prune_backups(dir: &Path) {
+    let mut items: Vec<PathBuf> = match fs::read_dir(dir) {
+        Ok(rd) => rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().starts_with("conf.user.json.bak-typora-rust-"))
+                    .unwrap_or(false)
+            })
+            .collect(),
+        Err(_) => return,
+    };
+    if items.len() <= 3 {
+        return;
+    }
+    items.sort(); // 文件名里带时间戳，字典序＝时间序
+    for p in items.into_iter().rev().skip(3) {
+        let _ = fs::remove_file(p);
+    }
+}
+
+/// 临时把 remote-debugging-port 写进配置——实测 Typora 不认命令行开关，只有这一条路。
+/// 改动前记录原值、做唯一命名备份，退出时用 [`restore_debug_flag`] 还原。
+/// 返回 (是否改动, 说明)
 pub fn ensure_debug_flag(port: u16) -> (bool, String) {
     let p = conf_path();
     if !p.exists() {
@@ -239,53 +390,123 @@ pub fn ensure_debug_flag(port: u16) -> (bool, String) {
         Ok(t) => t,
         Err(e) => return (false, format!("读取配置失败：{}", e)),
     };
-    let need = port.to_string();
-    match flags_span(&text) {
-        Some((a, b)) => {
-            let raw = strip_jsonc(&text[a..b]);
-            let mut flags: Vec<Value> = serde_json::from_str(&raw).unwrap_or_default();
-            let mut found: Option<usize> = None;
-            for (i, f) in flags.iter().enumerate() {
-                if let Some(name) = f.get(0).and_then(|x| x.as_str()) {
-                    if name == "remote-debugging-port" {
-                        found = Some(i);
-                    }
-                }
-            }
-            let mut changed = false;
-            match found {
-                Some(i) => {
-                    let cur = flags[i].get(1).and_then(|x| x.as_str()).unwrap_or("");
-                    if cur != need {
-                        flags[i] = json!(["remote-debugging-port", need]);
-                        changed = true;
-                    }
-                }
-                None => {
-                    flags.push(json!(["remote-debugging-port", need]));
-                    changed = true;
-                }
-            }
-            if !changed {
-                return (false, format!("配置已包含调试端口 {}", port));
-            }
-            let new_txt = serde_json::to_string(&flags).unwrap_or_else(|_| "[]".into());
-            let out = format!("{}{}{}", &text[..a], new_txt, &text[b..]);
-            let bak = p.with_extension("json.bak-typora-rust");
-            if !bak.exists() {
-                let _ = fs::copy(&p, &bak);
-            }
-            let mut f = match fs::File::create(&p) {
-                Ok(f) => f,
-                Err(e) => return (false, format!("写入配置失败：{}", e)),
-            };
-            if f.write_all(out.as_bytes()).is_err() {
-                return (false, "写入配置失败".into());
-            }
-            (true, format!("已向 {} 写入调试端口 {}", p.display(), port))
-        }
-        None => (false, format!("配置里没有 flags 字段，请手动加入：{}", p.display())),
+    if flags_span(&text).is_none() {
+        return (
+            false,
+            format!("配置里没有 flags 字段，请手动加入：{}", p.display()),
+        );
     }
+    let flags = read_conf_flags(&text);
+    let need = port.to_string();
+    let cur = flag_value(&flags);
+    if cur == need {
+        return (false, format!("配置已包含调试端口 {}", port));
+    }
+    let sc = orig_sidecar();
+    if !sc.exists() {
+        let orig = if cur.is_empty() {
+            "ABSENT".to_string()
+        } else {
+            cur.clone()
+        };
+        if let Err(e) = fs::write(&sc, orig.as_bytes()) {
+            return (
+                false,
+                format!("无法记录原配置（{}），已放弃改动配置", e),
+            );
+        }
+    }
+    let bak = p.with_extension(format!("json.bak-typora-rust-{}", crate::util::now_stamp()));
+    let _ = fs::copy(&p, &bak);
+    prune_backups(p.parent().unwrap_or(Path::new(".")));
+    let out = patch_flag(&text, Some(&need)).unwrap_or_else(|| {
+        // 兜底：结构太怪就整体重写 flags 数组（会丢这一小段里的注释）
+        let mut f2: Vec<Value> = flags.clone();
+        match flag_index(&f2) {
+            Some(i) => f2[i] = json!([FLAG_NAME, need]),
+            None => f2.push(json!([FLAG_NAME, need])),
+        }
+        let (a, b) = flags_span(&text).unwrap_or((0, 0));
+        let new_txt = serde_json::to_string(&f2).unwrap_or_else(|_| "[]".into());
+        format!("{}{}{}", &text[..a], new_txt, &text[b..])
+    });
+    if let Err(e) = crate::util::atomic_write(&p, out.as_bytes()) {
+        return (false, format!("写入配置失败：{}", e));
+    }
+    (
+        true,
+        format!(
+            "已临时写入调试端口 {}（退出时还原，备份 {}）",
+            port,
+            bak.file_name()
+                .map(|x| x.to_string_lossy().to_string())
+                .unwrap_or_default()
+        ),
+    )
+}
+
+/// 配置里本来就写着的调试端口（用户自己设过就沿用，不来回改）。
+pub fn conf_debug_port() -> Option<u16> {
+    let text = fs::read_to_string(conf_path()).ok()?;
+    let v = flag_value(&read_conf_flags(&text));
+    v.parse::<u16>().ok().filter(|p| *p > 1024)
+}
+
+/// 旧版本（2.0.0）会把 9222 永久写进配置且从不还原。这里做一次性清理：
+/// 只认"原值就是 9222 且没有旁注文件"这种情况——那基本只能是本工具留下的。
+pub fn cleanup_legacy_injection() -> Option<String> {
+    if orig_sidecar().exists() {
+        return None; // 有旁注说明是新版本注入的，交给 restore_debug_flag
+    }
+    let p = conf_path();
+    let text = fs::read_to_string(&p).ok()?;
+    let flags = read_conf_flags(&text);
+    if flag_value(&flags) != "9222" {
+        return None;
+    }
+    let out = patch_flag(&text, None)?;
+    if out == text {
+        return None;
+    }
+    let bak = p.with_extension(format!("json.bak-typora-rust-{}", crate::util::now_stamp()));
+    let _ = fs::copy(&p, &bak);
+    prune_backups(p.parent().unwrap_or(Path::new(".")));
+    crate::util::atomic_write(&p, out.as_bytes()).ok()?;
+    Some("检测到旧版本常驻在 Typora 配置里的调试端口 9222，已移除（如需保留请自行加回）".into())
+}
+
+/// 把配置还原成注入前的样子。没有旁注文件就什么都不做（说明没改过配置）。
+pub fn restore_debug_flag() -> Option<String> {
+    let sc = orig_sidecar();
+    let orig = fs::read_to_string(&sc).ok()?.trim().to_string();
+    let p = conf_path();
+    let mut msg = String::new();
+    if let Ok(text) = fs::read_to_string(&p) {
+        let want = if orig.is_empty() || orig == "ABSENT" {
+            None
+        } else {
+            Some(orig.as_str())
+        };
+        if let Some(out) = patch_flag(&text, want) {
+            if out != text {
+                if let Err(e) = crate::util::atomic_write(&p, out.as_bytes()) {
+                    // 写不进去就留着旁注，下次再试
+                    return Some(format!("还原 Typora 配置失败：{}", e));
+                }
+                msg = if want.is_none() {
+                    "已从 Typora 配置里移除临时调试端口".into()
+                } else {
+                    format!("已把 Typora 配置的调试端口还原为 {}", orig)
+                };
+            }
+        }
+    }
+    let _ = fs::remove_file(&sc);
+    Some(if msg.is_empty() {
+        "Typora 配置无需还原".into()
+    } else {
+        msg
+    })
 }
 
 // ---------------- 环境 ----------------
@@ -320,12 +541,32 @@ pub fn typora_running() -> bool {
     }
 }
 
+/// 关 Typora 分两步：先 `taskkill`（不带 /F，等于给窗口发 WM_CLOSE，让 Typora 自己
+/// 处理未保存的改动），等 8 秒还不退才（且仅当 force）强杀。
+/// 强杀会丢掉用户没保存的编辑，所以日志里必须说清楚。
 pub fn kill_typora(force: bool, log: &Logger) {
+    if !typora_running() {
+        log("Typora 未在运行");
+        return;
+    }
     let mut c = Command::new("taskkill");
     c.args(["/IM", "Typora.exe"]);
-    if force {
-        c.arg("/F");
+    c.creation_flags(CREATE_NO_WINDOW);
+    let _ = c.output();
+    for _ in 0..40 {
+        if !typora_running() {
+            log("Typora 已正常退出");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
+    if !force {
+        log("Typora 8 秒内没有退出（可能有未保存的对话框），保留它继续运行");
+        return;
+    }
+    log("⚠ Typora 未响应正常退出，强制结束——它里面未保存的改动会丢失");
+    let mut c = Command::new("taskkill");
+    c.args(["/IM", "Typora.exe", "/F"]);
     c.creation_flags(CREATE_NO_WINDOW);
     let _ = c.output();
     for _ in 0..30 {
@@ -334,12 +575,12 @@ pub fn kill_typora(force: bool, log: &Logger) {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    log("已关闭 Typora");
+    log("Typora 已强制结束");
 }
 
-/// 优先复用已经开着调试端口的 Typora，否则挑一个空闲端口。
-/// 注意：9222 上如果是别的 Electron 应用（VS Code 之类），不能复用，
-/// 否则会连到别人身上，最后误报"文档未能就绪"。
+/// 挑一个调试端口：9222 上已经是 Typora（或看不出来是谁）就复用，
+/// 确认被别的程序占着才换一个空闲端口。
+/// 注意：端口靠 PID + 映像名核实（见 `cdp::port_owner`），不是靠猜。
 pub fn prepare_port() -> u16 {
     // 9222 上是 Typora（或者看不出来是谁）就复用；确认是别的程序才换端口
     if !matches!(crate::cdp::port_owner(9222), crate::cdp::PortOwner::Other(_)) {
@@ -469,6 +710,8 @@ pub struct Engine {
     sessions: Vec<Cdp>,
     main: Option<usize>,
     allow_kill: bool,
+    /// 这个 Typora 实例是不是本程序拉起来的（不是就不去关它）
+    owns: bool,
 }
 
 impl Engine {
@@ -482,6 +725,7 @@ impl Engine {
             sessions: vec![],
             main: None,
             allow_kill: false,
+            owns: false,
         }
     }
 
@@ -559,6 +803,8 @@ impl Engine {
     }
 
     fn spawn_typora(&self, md: &str) -> std::io::Result<()> {
+        // 注意：实测 Typora 不认命令行里的 --remote-debugging-port（传了也不开端口），
+        // 所以端口只能走 conf.user.json；注入与还原见 ensure_debug_flag / restore_debug_flag。
         let mut cmd = Command::new(&self.typora);
         cmd.arg(md);
         cmd.env_remove("ELECTRON_RUN_AS_NODE");
@@ -580,14 +826,15 @@ impl Engine {
                     "Typora 正在运行但没开调试端口，需要先退出它（未保存的内容请先保存）".into(),
                 ));
             }
-            self.say("检测到残留的 Typora（未开调试端口），先关掉再启动");
-            kill_typora(true, &self.log);
+            self.say("检测到残留的 Typora（未开调试端口），先请它正常退出");
+            kill_typora(false, &self.log);
         }
         if let Err(e) = self.spawn_typora(md) {
             return Err(EngineError::Msg(format!("启动 Typora 失败：{}", e)));
         }
         // 从这一刻起，Typora 是本程序拉起来的，后续可以放心关掉重启
         self.allow_kill = true;
+        self.owns = true;
         let t0 = Instant::now();
         let mut respawned = false;
         while t0.elapsed() < Duration::from_secs(90) {
@@ -795,13 +1042,24 @@ impl Engine {
     }
 
     pub fn shutdown(&mut self) {
-        for c in self.sessions.iter_mut() {
-            let _ = c.js("ClientCommand.close();'x'");
+        if self.owns {
+            for c in self.sessions.iter_mut() {
+                let _ = c.js("ClientCommand.close();'x'");
+            }
         }
         self.sessions.clear();
         self.main = None;
+        if !self.owns {
+            // 复用用户自己开着的 Typora 时，只断开连接，不替人家关窗口
+            // （里面有他没保存的东西，关掉就是事故）
+            if cdp_alive(self.port) {
+                self.say("Typora 是你自己开着的，保留原样不动");
+            }
+            return;
+        }
         std::thread::sleep(Duration::from_millis(800));
-        kill_typora(true, &self.log);
+        // 只请求正常退出：万一用户在里面改了东西，留给它自己弹保存框
+        kill_typora(false, &self.log);
     }
 
     fn fire(&mut self, kind: &str, target: &str) -> EResult<()> {
@@ -963,4 +1221,61 @@ pub fn clip(s: &str, n: usize) -> String {
     }
     let tail: String = ch[ch.len() - (n - 3)..].iter().collect();
     format!("…{}", tail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_inserts_into_nonempty_flags() {
+        let t = "{\n  \"flags\": [\n    [\"a\", \"1\"]\n  ]\n}\n";
+        let out = patch_flag(t, Some("9222")).unwrap();
+        assert!(out.contains("[\"remote-debugging-port\", \"9222\"]"), "{}", out);
+        // 其余内容原样保留
+        assert!(out.contains("[\"a\", \"1\"]"));
+        assert_eq!(read_conf_flags(&out).len(), 2);
+    }
+
+    #[test]
+    fn patch_inserts_into_empty_flags() {
+        let t = "{\"flags\": []}";
+        let out = patch_flag(t, Some("9222")).unwrap();
+        assert_eq!(out, "{\"flags\": [[\"remote-debugging-port\", \"9222\"]]}");
+        assert_eq!(read_conf_flags(&out).len(), 1);
+    }
+
+    #[test]
+    fn patch_replaces_value_and_keeps_comments() {
+        let t = "{\n  \"flags\": [\n    // 我自己的开关\n    [\"remote-debugging-port\", \"9222\"]\n  ]\n}\n";
+        let out = patch_flag(t, Some("9300")).unwrap();
+        assert!(out.contains("\"9300\""), "{}", out);
+        assert!(out.contains("// 我自己的开关"), "注释被吃掉了: {}", out);
+        assert!(!out.contains("9222"));
+    }
+
+    #[test]
+    fn patch_removes_entry_and_commas() {
+        let t = "{\n  \"flags\": [\n    [\"a\", \"1\"],\n    [\"remote-debugging-port\", \"9222\"]\n  ]\n}";
+        let out = patch_flag(t, None).unwrap();
+        assert!(!out.contains("remote-debugging-port"), "{}", out);
+        // 剩下的数组仍然能被解析
+        assert_eq!(read_conf_flags(&out).len(), 1);
+
+        let t2 = "{\"flags\": [[\"remote-debugging-port\", \"9222\"], [\"b\", \"2\"]]}";
+        let out2 = patch_flag(t2, None).unwrap();
+        assert!(!out2.contains("remote-debugging-port"), "{}", out2);
+        assert_eq!(read_conf_flags(&out2).len(), 1);
+    }
+
+    #[test]
+    fn patch_restores_to_original_value() {
+        let t = "{\"flags\": [[\"remote-debugging-port\", \"9300\"]]}";
+        let out = patch_flag(t, Some("9222")).unwrap();
+        assert!(out.contains("9222"));
+        // 还原成"原本没有"则整项消失
+        let out2 = patch_flag(&out, None).unwrap();
+        assert!(!out2.contains("remote-debugging-port"), "{}", out2);
+        assert_eq!(read_conf_flags(&out2).len(), 0);
+    }
 }
