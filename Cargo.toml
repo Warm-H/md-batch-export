@@ -4,7 +4,7 @@ version = "2.0.0"
 edition = "2021"
 description = "批量导出目录下的 Markdown 为 PDF/HTML（借助本机已授权安装的 Typora），非官方工具"
 license = "MIT"
-repository = "https://github.com/Warm-H/typora-batch-export"
+repository = "https://github.com/Warm-H/md-batch-export"
 
 [dependencies]
 eframe = "0.29"
