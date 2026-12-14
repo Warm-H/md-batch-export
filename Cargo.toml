@@ -1,0 +1,30 @@
+[package]
+name = "typora_batch"
+version = "2.0.0"
+edition = "2021"
+description = "批量导出目录下的 Markdown 为 PDF/HTML（借助本机已授权安装的 Typora），非官方工具"
+license = "MIT"
+repository = "https://github.com/Warm-H/typora-batch-export"
+
+[dependencies]
+eframe = "0.29"
+serde_json = "1"
+chrono = "0.4"
+regex = "1"
+raw-window-handle = "0.6"
+rfd = "0.15"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_Controls",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 2
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1

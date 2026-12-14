@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+*.pdb
+
+# 运行时产物（别提交）
+crash.log
+整理报告/
+*.log
+*.wtx*
+meta.json
+_lic.json
