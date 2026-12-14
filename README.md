@@ -16,6 +16,18 @@
 
 ---
 
+---
+
+## 下载（编译好的 exe）
+
+不想装 Rust 工具链的话，直接拿现成的：
+
+**<https://github.com/Warm-H/md-batch-export/releases/latest>**
+
+压缩包里有 `Markdown批量导出Typora版.exe`、`使用说明.txt`、`THIRD_PARTY_LICENSES.md`、`LICENSE`。
+Windows x64，单文件、免安装、无运行库依赖。**分发或转发时请把 `THIRD_PARTY_LICENSES.md` 一起带上**
+（exe 里静态编入了 egui 默认字体，OFL/UFL 要求随附许可文本）。
+
 ## 先说风险（这条最要紧）
 
 - **会关闭 / 重启 Typora。** 程序需要 Typora 带着调试端口运行，所以会请当前实例正常退出；
