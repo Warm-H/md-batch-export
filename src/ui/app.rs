@@ -98,10 +98,12 @@ pub(crate) enum UpdateUiState {
     UpToDate {
         latest: String,
         html_url: String,
+        via: String,
     },
     Available(ReleaseInfo),
     Downloading {
         info: ReleaseInfo,
+        via: String,
         got: u64,
         total: u64,
     },
@@ -212,10 +214,11 @@ impl App {
             self.show_update = true;
         }
         let repo = self.cfg.update_repo.clone();
+        let mirror = self.cfg.update_mirror.clone();
         let (tx, rx) = mpsc::channel();
         self.upd_rx = Some(rx);
         std::thread::spawn(move || {
-            let out = updater::check_latest(&repo);
+            let out = updater::check_latest(&repo, &mirror);
             let _ = tx.send(UpdateEvent::Checked(out));
         });
     }
@@ -223,8 +226,10 @@ impl App {
     pub(crate) fn start_update_download(&mut self, info: ReleaseInfo) {
         self.upd_cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.upd_cancel.clone();
+        let mirror = self.cfg.update_mirror.clone();
         self.upd_state = UpdateUiState::Downloading {
             info: info.clone(),
+            via: "正在优选加速源…".to_string(),
             got: 0,
             total: info.asset_size,
         };
@@ -232,7 +237,7 @@ impl App {
         self.upd_rx = Some(rx);
         std::thread::spawn(move || {
             let tx2 = tx.clone();
-            match updater::download_and_install(&info, &cancel, move |ev| {
+            match updater::download_and_install(&info, &mirror, &cancel, move |ev| {
                 let _ = tx2.send(ev);
             }) {
                 Ok(msg) => {
@@ -451,8 +456,17 @@ impl App {
                 match urx.try_recv() {
                     Ok(UpdateEvent::Checked(outcome)) => {
                         match outcome {
-                            CheckOutcome::UpToDate { latest, html_url, .. } => {
-                                self.upd_state = UpdateUiState::UpToDate { latest, html_url };
+                            CheckOutcome::UpToDate {
+                                latest,
+                                html_url,
+                                via,
+                                ..
+                            } => {
+                                self.upd_state = UpdateUiState::UpToDate {
+                                    latest,
+                                    html_url,
+                                    via,
+                                };
                             }
                             CheckOutcome::Available(info) => {
                                 self.upd_state = UpdateUiState::Available(info);
@@ -469,10 +483,24 @@ impl App {
                         keep = false;
                         break;
                     }
-                    Ok(UpdateEvent::DownloadProg(got, total)) => {
-                        if let UpdateUiState::Downloading { info, .. } = &self.upd_state {
+                    Ok(UpdateEvent::DownloadSource(via)) => {
+                        if let UpdateUiState::Downloading {
+                            info, got, total, ..
+                        } = &self.upd_state
+                        {
                             self.upd_state = UpdateUiState::Downloading {
                                 info: info.clone(),
+                                via,
+                                got: *got,
+                                total: *total,
+                            };
+                        }
+                    }
+                    Ok(UpdateEvent::DownloadProg(got, total)) => {
+                        if let UpdateUiState::Downloading { info, via, .. } = &self.upd_state {
+                            self.upd_state = UpdateUiState::Downloading {
+                                info: info.clone(),
+                                via: via.clone(),
                                 got,
                                 total,
                             };

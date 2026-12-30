@@ -80,6 +80,10 @@ fn default_update_repo() -> String {
     crate::updater::DEFAULT_UPDATE_REPO.to_string()
 }
 
+fn default_update_mirror() -> String {
+    crate::updater::DEFAULT_UPDATE_MIRROR.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -117,6 +121,9 @@ pub struct AppConfig {
     /// GitHub 更新仓库（格式 `owner/repo`）
     #[serde(default = "default_update_repo")]
     pub update_repo: String,
+    /// GitHub 加速源（`auto` 自动优选内置国内镜像 / `direct` 直连 / 自定义镜像前缀如 `https://ghfast.top/`）
+    #[serde(default = "default_update_mirror")]
+    pub update_mirror: String,
     /// 启动时静默检查 GitHub Releases 更新
     #[serde(default = "default_true")]
     pub auto_check_update: bool,
@@ -145,6 +152,7 @@ impl Default for AppConfig {
             kill_ok: false,
             dark_mode: false,
             update_repo: default_update_repo(),
+            update_mirror: default_update_mirror(),
             auto_check_update: true,
         }
     }

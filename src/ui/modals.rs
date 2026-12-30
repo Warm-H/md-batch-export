@@ -391,14 +391,42 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         want_recheck = true;
                     }
                 });
-                ui.add_space(12.0);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    row_label(ui, &p, "加速源");
+                    let w = (ui.available_width() - 160.0).max(140.0);
+                    text_field(
+                        ui,
+                        &p,
+                        &mut app.cfg.update_mirror,
+                        "auto（自动优选国内镜像） / direct / 自定义镜像前缀",
+                        w,
+                    );
+                    if ghost(ui, &p, "自动优选", true) {
+                        app.cfg.update_mirror = "auto".into();
+                        app.cfg.save();
+                    }
+                    if ghost(ui, &p, "直连", true) {
+                        app.cfg.update_mirror = "direct".into();
+                        app.cfg.save();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add_space(84.0);
+                    ui.label(
+                        RichText::new("auto 模式自动轮询 ghfast.top / gh-proxy.com / ghproxy.net / gh.llkk.cc 并做 SHA-256 校验，失败自动回退直连。")
+                            .size(11.5)
+                            .color(p.muted),
+                    );
+                });
+                ui.add_space(10.0);
                 ui.separator();
                 ui.add_space(10.0);
 
                 match &app.upd_state {
                     UpdateUiState::Idle => {
                         ui.label(
-                            RichText::new("点击「立即检查」连接 GitHub 查询最新 Release。")
+                            RichText::new("点击「立即检查」通过加速源查询 GitHub 最新 Release。")
                                 .size(13.5)
                                 .color(p.muted),
                         );
@@ -407,19 +435,26 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(
-                                RichText::new("正在连接 api.github.com 查询最新版本…")
+                                RichText::new("正在通过加速源查询最新版本…")
                                     .size(13.5)
                                     .color(p.soft),
                             );
                         });
                     }
-                    UpdateUiState::UpToDate { latest, html_url } => {
+                    UpdateUiState::UpToDate {
+                        latest,
+                        html_url,
+                        via,
+                    } => {
                         ui.horizontal(|ui| {
                             badge(ui, "已是最新", p.ok, p.ok_soft);
                             ui.label(
-                                RichText::new(format!("GitHub 最新版本为 v{}，无需更新。", latest))
-                                    .size(13.5)
-                                    .color(p.soft),
+                                RichText::new(format!(
+                                    "GitHub 最新版本为 v{}（通道：{}），无需更新。",
+                                    latest, via
+                                ))
+                                .size(13.5)
+                                .color(p.soft),
                             );
                         });
                         if !html_url.is_empty() {
@@ -450,9 +485,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(format!(
-                                    "安装包：{}（{}）",
+                                    "安装包：{}（{} · 检查通道：{}）",
                                     asset,
-                                    format_bytes(info.asset_size)
+                                    format_bytes(info.asset_size),
+                                    info.via
                                 ))
                                 .size(12.5)
                                 .color(p.muted),
@@ -481,7 +517,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
                             if info.asset_url.is_some()
-                                && primary(ui, &p, "立即下载并更新", !app.running)
+                                && primary(ui, &p, "立即加速下载并更新", !app.running)
                             {
                                 want_download = Some(info.clone());
                             }
@@ -492,10 +528,16 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             }
                         });
                     }
-                    UpdateUiState::Downloading { info, got, total } => {
+                    UpdateUiState::Downloading {
+                        info,
+                        via,
+                        got,
+                        total,
+                    } => {
                         ui.label(
                             RichText::new(format!(
-                                "正在下载 v{}：{} / {}",
+                                "正在通过「{}」下载 v{}：{} / {}",
+                                via,
                                 info.version,
                                 format_bytes(*got),
                                 if *total > 0 {

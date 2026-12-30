@@ -31,7 +31,7 @@ pub fn print_help() {
     println!("用法：");
     println!("  typora_batch.exe --cli --folder <目录> [导出选项]");
     println!("  typora_batch.exe --cli --organize <pdf|html|dates|fiximg|mdimg> --folder <目录> [整理选项]");
-    println!("  typora_batch.exe --cli --check-update [--repo <owner/repo>]");
+    println!("  typora_batch.exe --cli --check-update [--repo <owner/repo>] [--mirror <auto|direct|URL>]");
     println!();
     println!("导出选项：");
     println!("  --folder <路径>      素材目录或单个 .md 文件（必填）");
@@ -85,14 +85,24 @@ pub fn run(args: &[String]) -> i32 {
         let repo = get_opt(args, "--repo")
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| crate::updater::DEFAULT_UPDATE_REPO.to_string());
-        println!("[cli] 正在检查 GitHub 更新（{}）…", repo);
-        match crate::updater::check_latest(&repo) {
+        let mirror = get_opt(args, "--mirror")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| crate::updater::DEFAULT_UPDATE_MIRROR.to_string());
+        println!(
+            "[cli] 正在检查 GitHub 更新（仓库 {} · 加速源 {}）…",
+            repo, mirror
+        );
+        match crate::updater::check_latest(&repo, &mirror) {
             crate::updater::CheckOutcome::UpToDate {
                 current,
                 latest,
                 html_url,
+                via,
             } => {
-                println!("当前已是最新版本：v{}（GitHub 最新：v{}）", current, latest);
+                println!(
+                    "当前已是最新版本：v{}（GitHub 最新：v{} · 通道：{}）",
+                    current, latest, via
+                );
                 if !html_url.is_empty() {
                     println!("发布页：{}", html_url);
                 }
@@ -100,10 +110,11 @@ pub fn run(args: &[String]) -> i32 {
             }
             crate::updater::CheckOutcome::Available(info) => {
                 println!(
-                    "发现新版本：v{}（当前 v{}，发布日期 {}）",
+                    "发现新版本：v{}（当前 v{}，发布日期 {} · 通道：{}）",
                     info.version,
                     crate::updater::CURRENT_VERSION,
-                    info.published_at
+                    info.published_at,
+                    info.via
                 );
                 println!("标题：{}", info.name);
                 println!("发布页：{}", info.html_url);

@@ -35,7 +35,7 @@
 - **新增多格式 & 自定义输出目录**：除 PDF / HTML 外，支持展开选用 **HTML(无样式)**、**PNG 长图**、**Word(DOCX)**；支持留空同目录输出或指定独立输出根目录（保留相对目录结构）。
 - **Markdown 断图离线预检**：在「检查」页或 `--organize mdimg` 下无需启动 Typora 即可秒级扫描所有 `.md` 的本地图片引用（自动跳过围栏代码块与行内代码），提前定位缺失图片。
 - **GUI 预扫描预览与实时文件显示**：一键「预扫描预览」即时展示缺失/残缺/过期统计；导出中状态栏与右侧面板实时展示当前处理的文档路径与预计剩余时间。
-- **GitHub Releases 在线检查更新与一键就地更新**：基于 Windows 原生 WinHTTP（自动兼容系统代理、零额外 TLS 依赖），支持启动静默检查、侧边栏红点提醒、Release Notes 预览、`.exe` / `.zip` 进度条下载与无脚本原子就地替换重启；配套 `.github/workflows/release.yml` 推送 `v*` 标签自动构建发布。
+- **GitHub Releases 加速源在线检查更新与一键就地更新**：基于 Windows 原生 WinHTTP（自动兼容系统代理、零额外 TLS 依赖），内置国内多加速源自动轮询与故障转移（`ghfast.top` / `gh-proxy.com` / `ghproxy.net` / `gh.llkk.cc`，支持自定义加速源或直连）；优先通过加速源拉取 Release 内置 `latest.json`（免 GitHub API 限流）并内置纯 Rust SHA-256 校验，保障下载安全可靠；配套 `.github/workflows/release.yml` 推送 `v*` 标签自动构建发布。
 - **结构化 JSON 报告与一键分发打包**：CLI 支持 `--json-report` 输出 JSON 报告；提供 `.\package.ps1` 一键生成免安装分发目录与 ZIP 压缩包。
 - **一键闭环重试与重导**：导出结果页支持「仅重试失败项」；日期检测结果页支持「一键重导过期文档」；整理模式新增「清理目标目录陈旧文件（镜像同步）」。
 - **深浅双主题 & 增强日志页**：侧边栏一键切换暖白浅色 / 石墨深色主题；日志页支持分级着色、实时关键词过滤、仅看警告/错误开关及一键复制全部。
@@ -95,8 +95,8 @@ PowerShell 原生一键脚本（自动探测最新 MSVC 工具链与 Windows SDK
 # 查看完整帮助
 typora_batch.exe --cli --help
 
-# 检查 GitHub 最新 Release 更新
-typora_batch.exe --cli --check-update [--repo Warm-H/md-batch-export]
+# 检查 GitHub 最新 Release 更新（默认 auto 自动优选国内加速源，可指定 direct 或自定义镜像前缀）
+typora_batch.exe --cli --check-update [--repo Warm-H/md-batch-export] [--mirror auto|direct|https://ghfast.top/]
 
 # 导出（默认 PDF + HTML；可附加 --out-dir / --exclude / --html-plain / --image / --docx / --dry-run / --json-report / --kill-typora）
 typora_batch.exe --cli --folder "D:\docs" --pdf --html --exclude "drafts,tmp*" --json-report
