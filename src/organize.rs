@@ -1,17 +1,18 @@
-//! 整理：生成纯 PDF 版（传网盘）与纯 HTML 版（传官网），含增量跳过与硬链接。
-use crate::engine::Logger;
+//! 整理：生成纯 PDF 版（传网盘）与纯 HTML 版（传官网），含增量跳过、硬链接与可选陈旧文件清理。
 use crate::util::*;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 pub const VIDEO_EXT: &[&str] = &[
     "mp4", "avi", "mov", "mkv", "wmv", "flv", "webm", "m4v", "rmvb", "rm", "mpg", "mpeg", "ts",
     "3gp", "ogv", "vob", "f4v",
 ];
-/// 非网页资产（可选排除：压缩包、数据库、可执行文件等）
+
+/// 非网页资产（可选排除：压缩包、数据库、办公文档、可执行文件等）
 pub const NONWEB_EXT: &[&str] = &[
     "zip", "rar", "7z", "tar", "gz", "db", "sqlite", "exe", "msi", "bkp", "bak", "xlsx", "xls",
     "docx", "doc", "pptx", "ppt", "psd", "ai", "torrent", "ini", "log", "tmp",
@@ -34,6 +35,7 @@ pub enum Mode {
     Html,
     Dates,
     FixImg,
+    CheckMdImg,
 }
 
 impl Mode {
@@ -43,8 +45,10 @@ impl Mode {
             Mode::Html => "纯HTML版",
             Mode::Dates => "日期检测",
             Mode::FixImg => "图片路径检查",
+            Mode::CheckMdImg => "MD断图预检",
         }
     }
+
     pub fn out_dir_name(&self, product: &str) -> String {
         match self {
             Mode::Pdf => format!("{}-纯PDF版本上传网盘", product),
@@ -63,6 +67,8 @@ pub struct Cfg {
     pub drop_nonweb: bool,
     /// 硬链接代替复制，省空间
     pub link: bool,
+    /// 镜像清理：删除输出目录中源目录已不再保留的陈旧文件
+    pub clean_stale: bool,
     /// 图片检查：只检测不改
     pub dry: bool,
 }
@@ -73,6 +79,7 @@ pub struct Summary {
     pub out: String,
     pub copied: usize,
     pub removed: usize,
+    pub cleaned: usize,
     pub total: usize,
     pub bytes: u64,
     pub fails: Vec<(String, String)>,
@@ -86,10 +93,12 @@ pub struct Summary {
     pub line: String,
     /// 报告文件路径
     pub report: String,
-    /// 附带说明（如「需重导 0 个」）
+    /// 附带说明
     pub notes: Vec<String>,
     /// 明细清单（文件, 说明）
     pub items: Vec<(String, String)>,
+    /// 日期检测产出的待重导 `.md` 路径列表（供界面一键“重导过期文档”）
+    pub stale_mds: Vec<String>,
 }
 
 impl Summary {
@@ -98,10 +107,10 @@ impl Summary {
             return self.line.clone();
         }
         let mut s = format!(
-            "{}：处理 {} 个文件 · {} · 清理 {} 个 · 失败 {}",
+            "{}：处理 {} 个文件 · {} · 过滤 {} 个 · 失败 {}",
             self.mode_tag,
             self.copied,
-            mb(self.bytes),
+            format_bytes(self.bytes),
             self.removed,
             self.fails.len()
         );
@@ -109,26 +118,21 @@ impl Summary {
             " · 新建 {} / 未变化 {} / 硬链接 {}",
             self.n_copy, self.n_same, self.n_link
         ));
+        if self.cleaned > 0 {
+            s.push_str(&format!(" · 清理陈旧 {}", self.cleaned));
+        }
         s.push_str(&format!(" · 耗时 {}", hms(self.elapsed)));
         s
     }
 }
 
-pub fn mb(b: u64) -> String {
-    let m = b as f64 / 1024.0 / 1024.0;
-    if m >= 1024.0 {
-        format!("{:.2} GB", m / 1024.0)
-    } else {
-        format!("{:.1} MB", m)
-    }
-}
-
-/// 源目录的最后一段名字，作为「产品名」默认值
+/// 源目录最后一段作为默认「产品名」
 pub fn product_of(src: &str) -> String {
     let t = src.trim_end_matches(['\\', '/']);
     Path::new(t)
         .file_name()
         .map(|x| x.to_string_lossy().to_string())
+        .filter(|x| !x.is_empty())
         .unwrap_or_else(|| "产品".to_string())
 }
 
@@ -141,13 +145,7 @@ pub fn sibling_out(src: &str, name: &str) -> PathBuf {
     }
 }
 
-fn ext_of(p: &Path) -> String {
-    p.extension()
-        .map(|x| x.to_string_lossy().to_lowercase())
-        .unwrap_or_default()
-}
-
-/// 递归列出目录下所有文件：(绝对路径, 相对路径)
+/// 递归列出目录下所有文件：`(绝对路径, 相对路径)`
 pub fn walk(root: &str) -> Vec<(PathBuf, String)> {
     let base = absolute(Path::new(root.trim_end_matches(['\\', '/'])));
     let mut out: Vec<(PathBuf, String)> = vec![];
@@ -169,7 +167,13 @@ pub fn walk(root: &str) -> Vec<(PathBuf, String)> {
         entries.sort();
         for path in entries {
             if path.is_dir() {
-                stack.push(path);
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if !is_dir_excluded(&name, &[]) {
+                    stack.push(path);
+                }
             } else {
                 let rel = path
                     .strip_prefix(&base)
@@ -192,7 +196,7 @@ fn prepare_out(out: &Path, log: &Logger) {
         let n = fs::read_dir(out).map(|r| r.count()).unwrap_or(0);
         if n > 0 {
             log(&format!(
-                "输出目录已存在且非空，将合并并覆盖同名文件：{}",
+                "输出目录已存在且非空，将增量合并并覆盖更新的文件：{}",
                 out.display()
             ));
         }
@@ -201,7 +205,6 @@ fn prepare_out(out: &Path, log: &Logger) {
     }
 }
 
-/// 复制单个文件；返回 (字节数, 状态 copy/same/link/fail)
 fn copy_one(
     src: &Path,
     dst: &Path,
@@ -209,7 +212,7 @@ fn copy_one(
     fails: &mut Vec<(String, String)>,
     log: &Logger,
 ) -> (u64, &'static str) {
-    let ssize = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+    let ssize = file_size(src);
     if dst.exists() {
         let dsz = fs::metadata(dst).map(|m| m.len()).unwrap_or(u64::MAX);
         let dts = file_time(dst).unwrap_or(SystemTime::UNIX_EPOCH);
@@ -225,13 +228,12 @@ fn copy_one(
         let _ = fs::create_dir_all(d);
     }
     if link {
-        // 先链到临时名再原子替换，避免留下半成品
         let mut tmp = dst.to_path_buf();
         let name = dst
             .file_name()
             .map(|x| x.to_string_lossy().to_string())
             .unwrap_or_default();
-        tmp.set_file_name(format!("{}.lk", name));
+        tmp.set_file_name(format!("{}.lk{}", name, std::process::id()));
         let _ = fs::remove_file(&tmp);
         if fs::hard_link(src, &tmp).is_ok() {
             if fs::rename(&tmp, dst).is_ok() {
@@ -243,14 +245,130 @@ fn copy_one(
     match fs::copy(src, dst) {
         Ok(n) => (n, "copy"),
         Err(e) => {
-            fails.push((
-                src.to_string_lossy().to_string(),
-                format!("{}", e),
-            ));
+            fails.push((src.to_string_lossy().to_string(), format!("{}", e)));
             log(&format!("  复制失败：{} ← {}", src.display(), e));
             (0, "fail")
         }
     }
+}
+
+/// 删除 `out_dir` 中不在 `expected_rels` 集合里的陈旧文件，并回收空子目录
+fn cleanup_stale_files(out_dir: &Path, expected_rels: &HashSet<String>, log: &Logger) -> usize {
+    if !out_dir.is_dir() {
+        return 0;
+    }
+    let existing = walk(&out_dir.to_string_lossy());
+    let mut removed = 0usize;
+    for (p, rel) in existing {
+        if !expected_rels.contains(&rel.to_lowercase()) && fs::remove_file(&p).is_ok() {
+            removed += 1;
+        }
+    }
+    // 自底向上清理空目录
+    let _ = prune_empty_dirs(out_dir, false);
+    if removed > 0 {
+        log(&format!("已清理输出目录中 {} 个源目录已删除的陈旧文件", removed));
+    }
+    removed
+}
+
+fn prune_empty_dirs(dir: &Path, remove_self: bool) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut empty = true;
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if !prune_empty_dirs(&p, true) {
+                empty = false;
+            }
+        } else {
+            empty = false;
+        }
+    }
+    if empty && remove_self {
+        let _ = fs::remove_dir(dir);
+    }
+    empty
+}
+
+/// 并发批量复制/硬链接（文件数 >= 16 时自动启用 4 线程 I/O 池）
+fn copy_batch_parallel(
+    files: &[(PathBuf, String)],
+    out: &Path,
+    link: bool,
+    cancel: &Arc<AtomicBool>,
+    log: &Logger,
+    emit: &Emit,
+) -> (usize, u64, usize, usize, usize, Vec<(String, String)>, bool) {
+    let total = files.len();
+    if total == 0 {
+        return (0, 0, 0, 0, 0, vec![], false);
+    }
+    let workers = if total >= 16 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 6)
+    } else {
+        1
+    };
+
+    let next_idx = AtomicUsize::new(0);
+    let done_cnt = AtomicUsize::new(0);
+    let stats_lock = Mutex::new((0usize, 0u64, 0usize, 0usize, 0usize, Vec::<(String, String)>::new()));
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut local_copied = 0usize;
+                let mut local_bytes = 0u64;
+                let mut local_copy = 0usize;
+                let mut local_same = 0usize;
+                let mut local_link = 0usize;
+                let mut local_fails: Vec<(String, String)> = Vec::new();
+
+                loop {
+                    if cancel.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total {
+                        break;
+                    }
+                    let (src, rel) = &files[idx];
+                    let (sz, how) = copy_one(src, &out.join(rel), link, &mut local_fails, log);
+                    local_bytes += sz;
+                    local_copied += 1;
+                    match how {
+                        "copy" => local_copy += 1,
+                        "same" => local_same += 1,
+                        "link" => local_link += 1,
+                        _ => {}
+                    }
+                    let d = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                    if d == total || d % 4 == 0 {
+                        (emit)(Event::Prog(d, total));
+                    }
+                    if d % 100 == 0 {
+                        log(&format!("  已处理 {}/{}", d, total));
+                    }
+                }
+                let mut g = stats_lock.lock().unwrap();
+                g.0 += local_copied;
+                g.1 += local_bytes;
+                g.2 += local_copy;
+                g.3 += local_same;
+                g.4 += local_link;
+                g.5.extend(local_fails);
+            });
+        }
+    });
+
+    let cancelled = cancel.load(Ordering::SeqCst);
+    let (copied, bytes, n_copy, n_same, n_link, fails) = stats_lock.into_inner().unwrap();
+    (copied, bytes, n_copy, n_same, n_link, fails, cancelled)
 }
 
 pub fn run(cfg: Cfg, cancel: Arc<AtomicBool>, emit: Emit) {
@@ -263,31 +381,20 @@ pub fn run(cfg: Cfg, cancel: Arc<AtomicBool>, emit: Emit) {
         work_dir().join("logs")
     };
     let log_path = log_dir.join(format!("处理日志_{}_{}.log", cfg.mode.tag(), now_stamp()));
-    let lp = log_path.clone();
     let em = emit.clone();
-    let logger: Logger = Arc::new(move |m: &str| {
-        let line = format!("[{}] {}", now_hm(), m);
-        (em)(Event::Log(line.clone()));
-        if let Ok(mut f) = fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&lp)
-        {
-            use std::io::Write as _;
-            let _ = f.write_all(line.as_bytes());
-            let _ = f.write_all(b"\n");
-        }
+    let logger = make_file_logger(log_path.clone(), move |line| {
+        (em)(Event::Log(line));
     });
     let log = logger.clone();
 
     let out_name = cfg.mode.out_dir_name(&cfg.product);
     let out = sibling_out(&cfg.src, &out_name);
-    // 日期检测 / 图片检查不产出目录，这里留空，免得界面上显示一个无关的路径
     let out_disp = if out_name.is_empty() {
         String::new()
     } else {
         out.to_string_lossy().to_string()
     };
+
     let mut s = Summary {
         mode_tag: cfg.mode.tag().to_string(),
         out: out_disp,
@@ -304,10 +411,7 @@ pub fn run(cfg: Cfg, cancel: Arc<AtomicBool>, emit: Emit) {
                 .into_iter()
                 .filter(|(p, _)| ext_of(p) == "pdf")
                 .collect();
-            log(&format!(
-                "开始整理纯 PDF 版：发现 {} 个 PDF",
-                files.len()
-            ));
+            log(&format!("开始整理纯 PDF 版：发现 {} 个 PDF", files.len()));
             log(&format!("输出到：{}", out.display()));
             if files.is_empty() {
                 log("没有找到 .pdf 文件，请先跑一遍导出。");
@@ -315,31 +419,27 @@ pub fn run(cfg: Cfg, cancel: Arc<AtomicBool>, emit: Emit) {
                 prepare_out(&out, &log);
             }
             s.total = files.len();
-            for (i, (src, rel)) in files.iter().enumerate() {
-                if cancel.load(Ordering::SeqCst) {
-                    log("已取消");
-                    s.cancelled = true;
-                    break;
-                }
-                let (sz, how) = copy_one(src, &out.join(rel), cfg.link, &mut fails, &log);
-                bytes += sz;
-                s.copied += 1;
-                match how {
-                    "copy" => s.n_copy += 1,
-                    "same" => s.n_same += 1,
-                    "link" => s.n_link += 1,
-                    _ => {}
-                }
-                emit(Event::Prog(i + 1, files.len()));
-                if (i + 1) % 50 == 0 {
-                    log(&format!("  已处理 {}/{}", i + 1, files.len()));
-                }
+            let expected: HashSet<String> = files.iter().map(|(_, r)| r.to_lowercase()).collect();
+            let (copied, b, n_copy, n_same, n_link, f, cancelled) =
+                copy_batch_parallel(&files, &out, cfg.link, &cancel, &log, &emit);
+            s.copied = copied;
+            bytes = b;
+            s.n_copy = n_copy;
+            s.n_same = n_same;
+            s.n_link = n_link;
+            fails = f;
+            s.cancelled = cancelled;
+            if s.cancelled {
+                log("已取消");
+            }
+            if !s.cancelled && cfg.clean_stale && out.is_dir() {
+                s.cleaned = cleanup_stale_files(&out, &expected, &log);
             }
             if s.total > 0 {
                 log(&format!(
                     "PDF 整理完成：{} 个文件，{}，失败 {}（新建 {} / 未变化跳过 {} / 硬链接 {}）",
                     s.copied,
-                    mb(bytes),
+                    format_bytes(bytes),
                     fails.len(),
                     s.n_copy,
                     s.n_same,
@@ -356,21 +456,24 @@ pub fn run(cfg: Cfg, cancel: Arc<AtomicBool>, emit: Emit) {
             s.copied = r.exports;
             s.report = r.report.clone();
             s.removed = r.missing;
+            s.stale_mds = r.stale_mds.clone();
             s.line = format!(
-                "日期检测：文档 {} 个 · 产物 {} 个 · 需重导 {} 个 · 正常 {} 个 · 缺产物 {} 个",
+                "日期检测：文档 {} 个 · 产物 {} 个 · 需重导 {} 条（{} 篇文档）· 正常 {} 个 · 缺产物 {} 条",
                 r.md_total,
                 r.exports,
                 r.early.len(),
+                r.stale_mds.len(),
                 r.late.len(),
                 r.missing
             );
             if r.early.is_empty() {
-                s.notes.push("没有需要重导的文件，所有产物都不早于文档。".into());
+                s.notes
+                    .push("没有需要重导的文件，所有产物都不早于文档。".into());
             }
             for it in r.early.iter().take(200) {
                 s.items.push((
                     it.file.clone(),
-                    format!("文档 {} · 产物 {}（{}）", it.doc_date, it.ex_date, it.kind),
+                    format!("文档 {} · 产物 {}（{}）", it.doc_time, it.ex_time, it.kind),
                 ));
             }
         }
@@ -394,31 +497,57 @@ pub fn run(cfg: Cfg, cancel: Arc<AtomicBool>, emit: Emit) {
                 r.missing.len()
             );
             if r.fixed == 0 && r.missing.is_empty() {
-                s.notes.push("所有图片引用都是可用的相对路径，未做改动。".into());
+                s.notes
+                    .push("所有图片引用都是可用的相对路径，未做改动。".into());
             }
             for it in r.missing.iter().take(200) {
-                s.items.push((it.html.clone(), format!("{} ← {}", it.r#ref, it.why)));
+                s.items
+                    .push((it.html.clone(), format!("{} ← {}", it.r#ref, it.why)));
+            }
+        }
+        Mode::CheckMdImg => {
+            let ep = emit.clone();
+            let r = crate::checks::check_md_images(&cfg.src, &log, &cancel, &move |d, t| {
+                (ep)(Event::Prog(d, t));
+            });
+            s.total = r.md_total;
+            s.copied = r.refs;
+            s.removed = r.missing.len();
+            s.report = r.report.clone();
+            s.line = format!(
+                "MD 断图预检：文档 {} 篇 · 本地图片引用 {} 处 · 断图 {} 处（涉及 {} 篇文档）",
+                r.md_total,
+                r.refs,
+                r.missing.len(),
+                r.broken_docs
+            );
+            if r.missing.is_empty() {
+                s.notes.push("所有 Markdown 本地图片引用均存在，无断图。".into());
+            }
+            for it in r.missing.iter().take(200) {
+                s.items
+                    .push((format!("{}:{}", it.md, it.line), format!("缺失：{}", it.r#ref)));
             }
         }
         Mode::Html => {
-            let mut excluded: Vec<String> =
-                vec!["md".into(), "pdf".into()];
-            excluded.extend(VIDEO_EXT.iter().map(|x| x.to_string()));
+            let mut excluded: HashSet<&'static str> = HashSet::from(["md", "pdf"]);
+            excluded.extend(VIDEO_EXT.iter().copied());
             if cfg.drop_nonweb {
-                excluded.extend(NONWEB_EXT.iter().map(|x| x.to_string()));
+                excluded.extend(NONWEB_EXT.iter().copied());
             }
             let all = walk(&cfg.src);
-            let mut keep: Vec<(PathBuf, String)> = vec![];
-            let mut skip: Vec<(PathBuf, String)> = vec![];
+            let mut keep: Vec<(PathBuf, String)> = Vec::with_capacity(all.len());
+            let mut skip: Vec<(PathBuf, String)> = Vec::new();
             for (p, rel) in all {
-                if excluded.contains(&ext_of(&p)) {
+                let ext = ext_of(&p);
+                if excluded.contains(ext.as_str()) {
                     skip.push((p, rel));
                 } else {
                     keep.push((p, rel));
                 }
             }
             log(&format!(
-                "开始整理纯 HTML 版：共 {} 个文件，保留 {} 个，清理 {} 个（.md / .pdf / 视频{}）",
+                "开始整理纯 HTML 版：共 {} 个文件，保留 {} 个，过滤 {} 个（.md / .pdf / 视频{}）",
                 keep.len() + skip.len(),
                 keep.len(),
                 skip.len(),
@@ -428,15 +557,17 @@ pub fn run(cfg: Cfg, cancel: Arc<AtomicBool>, emit: Emit) {
                     ""
                 }
             ));
-            let mut by_ext: std::collections::BTreeMap<String, usize> = Default::default();
+            let mut by_ext: BTreeMap<String, usize> = BTreeMap::new();
             for (p, _) in &skip {
                 *by_ext.entry(format!(".{}", ext_of(p))).or_insert(0) += 1;
             }
-            let detail: Vec<String> = by_ext
-                .iter()
-                .map(|(k, v)| format!("{} {} 个", k, v))
-                .collect();
-            log(&format!("清理明细：{}", detail.join("，")));
+            if !by_ext.is_empty() {
+                let detail: Vec<String> = by_ext
+                    .iter()
+                    .map(|(k, v)| format!("{} {} 个", k, v))
+                    .collect();
+                log(&format!("过滤明细：{}", detail.join("，")));
+            }
             log(&format!("输出到：{}", out.display()));
             if keep.is_empty() {
                 log("没有可保留的文件，请先跑一遍导出。");
@@ -445,31 +576,27 @@ pub fn run(cfg: Cfg, cancel: Arc<AtomicBool>, emit: Emit) {
             }
             s.total = keep.len();
             s.removed = skip.len();
-            for (i, (src, rel)) in keep.iter().enumerate() {
-                if cancel.load(Ordering::SeqCst) {
-                    log("已取消");
-                    s.cancelled = true;
-                    break;
-                }
-                let (sz, how) = copy_one(src, &out.join(rel), cfg.link, &mut fails, &log);
-                bytes += sz;
-                s.copied += 1;
-                match how {
-                    "copy" => s.n_copy += 1,
-                    "same" => s.n_same += 1,
-                    "link" => s.n_link += 1,
-                    _ => {}
-                }
-                emit(Event::Prog(i + 1, keep.len()));
-                if (i + 1) % 100 == 0 {
-                    log(&format!("  已处理 {}/{}", i + 1, keep.len()));
-                }
+            let expected: HashSet<String> = keep.iter().map(|(_, r)| r.to_lowercase()).collect();
+            let (copied, b, n_copy, n_same, n_link, f, cancelled) =
+                copy_batch_parallel(&keep, &out, cfg.link, &cancel, &log, &emit);
+            s.copied = copied;
+            bytes = b;
+            s.n_copy = n_copy;
+            s.n_same = n_same;
+            s.n_link = n_link;
+            fails = f;
+            s.cancelled = cancelled;
+            if s.cancelled {
+                log("已取消");
+            }
+            if !s.cancelled && cfg.clean_stale && out.is_dir() {
+                s.cleaned = cleanup_stale_files(&out, &expected, &log);
             }
             if s.total > 0 {
                 log(&format!(
-                    "HTML 整理完成：保留 {} 个文件，{}，清理 {} 个，失败 {}（新建 {} / 未变化跳过 {} / 硬链接 {}）",
+                    "HTML 整理完成：保留 {} 个文件，{}，过滤 {} 个，失败 {}（新建 {} / 未变化跳过 {} / 硬链接 {}）",
                     s.copied,
-                    mb(bytes),
+                    format_bytes(bytes),
                     s.removed,
                     fails.len(),
                     s.n_copy,
@@ -484,4 +611,54 @@ pub fn run(cfg: Cfg, cancel: Arc<AtomicBool>, emit: Emit) {
     s.fails = fails;
     s.elapsed = t0.elapsed().as_secs_f64();
     emit(Event::Done(Box::new(s)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn organize_pdf_incremental_and_clean_stale() {
+        let root = std::env::temp_dir().join(format!("typora_batch_org_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("docs");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("a.pdf"), b"%PDF-1.7 a").unwrap();
+        fs::write(src.join("sub/b.pdf"), b"%PDF-1.7 b").unwrap();
+        fs::write(src.join("a.md"), b"# hello").unwrap();
+
+        let out_dir = root.join("docs-纯PDF版本上传网盘");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(out_dir.join("stale.pdf"), b"old").unwrap();
+
+        let done: Arc<Mutex<Option<Summary>>> = Arc::new(Mutex::new(None));
+        let done2 = done.clone();
+        run(
+            Cfg {
+                src: src.to_string_lossy().to_string(),
+                product: "docs".into(),
+                mode: Mode::Pdf,
+                drop_nonweb: false,
+                link: false,
+                clean_stale: true,
+                dry: false,
+            },
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(move |ev| {
+                if let Event::Done(s) = ev {
+                    *done2.lock().unwrap() = Some(*s);
+                }
+            }),
+        );
+
+        let s = done.lock().unwrap().clone().unwrap();
+        assert_eq!(s.copied, 2);
+        assert_eq!(s.n_copy, 2);
+        assert_eq!(s.cleaned, 1);
+        assert!(!out_dir.join("stale.pdf").exists());
+        assert!(out_dir.join("sub/b.pdf").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

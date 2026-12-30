@@ -1,134 +1,114 @@
-# Markdown 批量导出（Typora 版，非官方）
+# Markdown 批量导出（Typora 版 · 非官方 v3.1 重构优化版）
 
-把一个目录里所有 `.md` 逐个用 **本机已安装的 Typora** 打开并导出为 PDF / HTML，附带整理、检查工具。
+基于 [Warm-H/md-batch-export](https://github.com/Warm-H/md-batch-export) 全面重构与深度优化的 Rust 原生桌面 & 命令行工具：借助本机已授权安装的 **Typora** 批量导出 Markdown 为 PDF / HTML / 无样式 HTML / PNG / Word(DOCX)，并提供增量整理、日期一致性检测与 HTML 图片路径修复功能。
 
-> ### 免责声明（请先读）
->
-> - 本项目是**第三方个人工具**，与 Typora 官方（typora.io）**没有任何关系**，未获其授权或背书。
->   仓库名里的 `typora` 只表示"给 Typora 用的"，不代表官方出品。
-> - 仓库**不包含、不分发** Typora 本体、安装包、主题、字体或任何授权码（License Key）。
->   使用前请自行购买并安装正版 Typora：<https://typora.io>
-> - 请勿用本项目规避试用期或授权限制。程序只做"代替你手点菜单"这件事，
->   你本机 Typora 能不能导出，取决于你自己的授权状态。
-> - 实现方式是通过 Typora 自带的 Chromium 调试端口调用其内部导出命令
->   （见下文「原理与风险」），属于非公开接口，**Typora 升级后可能失效**。
-> - 使用本项目的风险由使用者自行承担。
+> ### 免责声明
+> - 本项目为第三方开源工具，与 Typora 官方（typora.io）无任何关联，不包含也不分发 Typora 本体或授权码，请自行安装正版 Typora。
+> - 工具仅通过 Typora 本地 Chromium 调试端口代为触发其内置导出命令，不反编译、不修改 Typora 二进制，也不绕过任何授权校验。
 
 ---
 
+## v3.0 核心重构与优化亮点
+
+### 1. 关键缺陷修复
+- **修复 `conf.user.json` 双引号损坏 Bug**：原版替换已有 `remote-debugging-port` 值时会错误拼出 `""9300""` 破坏配置文件；现已彻底修复并通过单元测试覆盖。
+- **修复 JSONC 注释误匹配 Bug**：原版查找 `"flags"` 时未跳过 `//` 和 `/* */` 注释，易误改注释中的示例配置；现采用注释感知词法扫描。
+- **修复 CDP WebSocket 连接泄漏**：原版每次等待文档就绪都会向 `sessions` 重复追加同一页面的 WebSocket 连接（批量导 N 篇时呈 $O(N^2)$ 膨胀）；现改用 `HashMap<target_id, Cdp>` 按页面 ID 去重管理并及时清理失效连接。
+- **修复日志超长截断导致 UTF-8 切片 Panic**：原版按字节偏移截断中文日志字符串存在运行时崩溃风险；现改为定长 `VecDeque<LogEntry>` 队列存储。
+- **修复 Windows GUI 子系统下 CLI 无输出问题**：启动 `--cli` / `--help` 时自动附着父控制台（`AttachConsole`），并加入 `SetConsoleCtrlHandler` 支持 `Ctrl+C` 优雅中止与规范退出码。
+- **修复图片路径检查器的三处隐患**：
+  - `<a href="file:///...pdf">` 等非图片 `href` 不再被误拷贝到 HTML 目录；
+  - 同名文件冲突检测改为真实字节内容比对（`files_equal`），不再仅凭文件大小误判；
+  - 写回 HTML 时对空格/`#`/`%`/`?` 做安全百分号编码，且严格过滤重叠替换区间。
+
+### 2. 性能与稳定性优化
+- **预扫描与整理多线程加速**：`check_pdf` / `check_html` 改为仅读取文件头部与尾部（校验 `%PDF` 与 `%%EOF`），不再把数十 MB 的 PDF 整本读入内存；大文档库预扫描与整理复制自动启用多线程并行处理。
+- **Mermaid 图表与 MathJax 公式就绪探测**：导出前除校验图片加载外，还会检测 `.md-diagram-panel-preview` 与 `.md-mathjax-preview` 异步渲染完成状态（最长额外等待 5 秒），减少空白流程图/公式。
+- **智能目录过滤**：内置跳过 `.git` / `node_modules` / `.obsidian` / `.trash` / `整理报告` 及整理产物目录，并支持界面和 `--exclude` 自定义目录排除规则。
+- **文档精确匹配**：优先通过 Typora `File.filePath` 规范化绝对路径匹配当前标签页，解决不同子目录下同名 `README.md` 串页问题。
+- **取消秒级响应**：CDP 读循环采用 300ms 短超时 + 取消标志轮询，点击“停止”或按 `Ctrl+C` 即可立即中断并经由 `DebugPortGuard` RAII 守卫自动还原 `conf.user.json`。
+- **更可靠的端口与路径探测**：支持 IPv4 + IPv6 (`MIB_TCP6TABLE_OWNER_PID`) 监听进程核验；`ws://localhost:...` 地址兼容；Typora 自动发现新增 Windows 注册表（App Paths & Uninstall）与 `PATH` 探测。
+- **持久化缓冲日志器**：使用 `BufWriter<File>` 替代每条日志反复打开/关闭文件句柄；整理模块使用 `HashSet` $O(1)$ 扩展名过滤。
+
+### 3. 功能与交互体验升级
+- **模块化架构**：将原 2,200+ 行单文件 `main.rs` 拆分为清晰的 `typora/`、`ui/`、`export`、`organize`、`checks`、`cdp`、`cli`、`config`、`util` 模块。
+- **新增多格式 & 自定义输出目录**：除 PDF / HTML 外，支持展开选用 **HTML(无样式)**、**PNG 长图**、**Word(DOCX)**；支持留空同目录输出或指定独立输出根目录（保留相对目录结构）。
+- **Markdown 断图离线预检**：在「检查」页或 `--organize mdimg` 下无需启动 Typora 即可秒级扫描所有 `.md` 的本地图片引用（自动跳过围栏代码块与行内代码），提前定位缺失图片。
+- **GUI 预扫描预览与实时文件显示**：一键「预扫描预览」即时展示缺失/残缺/过期统计；导出中状态栏与右侧面板实时展示当前处理的文档路径与预计剩余时间。
+- **GitHub Releases 在线检查更新与一键就地更新**：基于 Windows 原生 WinHTTP（自动兼容系统代理、零额外 TLS 依赖），支持启动静默检查、侧边栏红点提醒、Release Notes 预览、`.exe` / `.zip` 进度条下载与无脚本原子就地替换重启；配套 `.github/workflows/release.yml` 推送 `v*` 标签自动构建发布。
+- **结构化 JSON 报告与一键分发打包**：CLI 支持 `--json-report` 输出 JSON 报告；提供 `.\package.ps1` 一键生成免安装分发目录与 ZIP 压缩包。
+- **一键闭环重试与重导**：导出结果页支持「仅重试失败项」；日期检测结果页支持「一键重导过期文档」；整理模式新增「清理目标目录陈旧文件（镜像同步）」。
+- **深浅双主题 & 增强日志页**：侧边栏一键切换暖白浅色 / 石墨深色主题；日志页支持分级着色、实时关键词过滤、仅看警告/错误开关及一键复制全部。
+
 ---
 
-## 下载（编译好的 exe）
+## 目录结构
 
-不想装 Rust 工具链的话，直接拿现成的：
+```text
+src/
+├── main.rs              # 程序入口、Panic 兜底配置还原、单实例保护、CLI 控制台附着
+├── cli.rs               # 命令行解析、--help、Ctrl+C 优雅中断与退出码
+├── config.rs            # 强类型 serde 配置（向下兼容 v2 cfg.json）与导出格式定义
+├── util.rs              # 路径规范化（去 \\?\）、原子写、内容比对、缓冲日志、安全截断
+├── cdp.rs               # 零依赖 CDP/WebSocket 客户端、IPv4+IPv6 端口 PID 归属核验
+├── export.rs            # 批量导出编排、极速预扫描、精确断点续跑、汇总报告
+├── organize.rs          # 纯 PDF / 纯 HTML 增量整理、硬链接与陈旧文件清理
+├── checks.rs            # 日期一致性检测与 HTML 图片路径检查修复
+├── updater.rs           # WinHTTP 原生 GitHub Releases 检查更新与就地自更新
+├── typora/
+│   ├── conf.rs          # JSONC 注释感知的调试端口注入/还原与 RAII 守卫
+│   ├── process.rs       # 注册表/多路径 Typora 自动探测、环境状态检查、优雅退出
+│   └── engine.rs        # 去重会话池、路径精确匹配、头尾快速产物校验与多格式导出
+└── ui/
+    ├── app.rs           # 主窗口控制与异步后台任务轮询
+    ├── theme.rs         # 浅色/深色双主题与中文字体配置
+    ├── widgets.rs       # 卡片、按钮、徽章、自绘复选框与无边框窗口控件
+    ├── win32.rs         # Win11 DWM 圆角 / Win10 区域圆角、互斥体与打开目录
+    ├── modals.rs        # 断点续跑、导出结果与整理检查结果弹窗
+    └── pages/           # export / organize / check / log 四个独立页面
+```
 
-**<https://github.com/Warm-H/md-batch-export/releases/latest>**
-
-压缩包里有 `Markdown批量导出Typora版.exe`、`使用说明.txt`、`THIRD_PARTY_LICENSES.md`、`LICENSE`。
-Windows x64，单文件、免安装、无运行库依赖。**分发或转发时请把 `THIRD_PARTY_LICENSES.md` 一起带上**
-（exe 里静态编入了 egui 默认字体，OFL/UFL 要求随附许可文本）。
-
-## 先说风险（这条最要紧）
-
-- **会关闭 / 重启 Typora。** 程序需要 Typora 带着调试端口运行，所以会请当前实例正常退出；
-  只有它 8 秒内不响应时才强制结束——**那一下会丢掉 Typora 里未保存的改动**。开始前请先保存手头文档。
-- **调试端口是临时的。** 注入前会记录原值并做一份带时间戳的备份，跑完（或下次启动）自动还原；
-  中途崩溃留下的注入也由下次启动清理，不会让 Typora 永久挂着一个无认证的调试端口。
-- **复用的实例不动。** 如果你本来就开着 Typora 且已经开了调试端口，程序只连上去用，结束时不会替你关窗口。
-
-## 功能
-
-| 页面 | 做什么 |
-| --- | --- |
-| 导出 | 批量把 `.md` 导成 PDF / HTML；可选"跳过已存在且最新"、"图片全部加载成功才导出" |
-| 整理 | 生成 `<产品名>-纯PDF版本上传网盘`（按原目录结构收拢 PDF）、`<产品名>-纯HTML版本上传官网`（只留 HTML 与图片，剔除 md/pdf/视频） |
-| 检查 | **日期检测**（产物早于文档 = 改过但没重导）、**图片路径检查**（把 `C:\...`、`file:///` 绝对引用改成同目录相对路径，图片不在旁边就拷过去） |
-| 运行日志 | 实时日志 |
-
-其他细节：
-
-- 支持断点续跑：中途停止/断电，下次启动提示"还剩 N 个"，接着导。
-- 增量整理：再点一次只补新增或改过的文件，未变化的跳过；同盘可用硬链接，不额外占空间。
-- 稳定性：每 10 个文件体检一次调试端口，挂了自动重启 Typora；单个失败重试一次，连续 3 个失败重启。
-- 命令行模式，便于脚本/自动化调用。
-
-## 界面
-
-左侧四个入口（导出 / 整理 / 检查 / 运行日志），右侧实时任务面板，无原生标题栏、圆角窗口、自绘勾选框。
-
-## 原理与风险
-
-1. 读 `%APPDATA%\Typora\conf\conf.user.json`，确保 `flags` 里有
-   `["remote-debugging-port", "9222"]`。没有就**临时写入**，同时记下原值（旁注文件
-   `conf.user.json.typora-rust-orig`）并做唯一命名备份（`conf.user.json.bak-typora-rust-<时间戳>`），
-   跑完调用 `restore_debug_flag()` 把这一项删掉或还原成你原来的值；写回是**文本级最小改动**，
-   `flags` 那一行后面的注释不会被吃掉。
-   （顺带说明：实测 Typora **不认**命令行里的 `--remote-debugging-port`，传了也不开端口，所以只能走配置。）
-2. 用 `ClientCommand.openWithPath()` 切文档、`ClientCommand.export({type, path, overwrite})` 触发导出、
-   `ClientCommand.close()` 收尾 —— 这些是 Typora 渲染进程里的**内部命令**，不是公开 API。
-   `close()` 只发给本程序自己拉起来的实例。
-3. 导出前后读 `document` 的图片状态（`img.complete / naturalWidth`），确保"图片都加载出来了"才导出。
-4. 关 Typora 分两步：`taskkill`（不带 `/F`，等于发 WM_CLOSE 让它自己处理未保存内容）→ 等 8 秒 →
-   仍在且确认要关，才 `/F` 强制结束，并在日志里写明"未保存的改动会丢失"。
-5. 端口上到底是谁：先 `GetExtendedTcpTable` 查监听该端口的 PID，再用 `QueryFullProcessImageNameW`
-   取映像名，**确认是 `Typora.exe` 才算数**；查不到 PID 才退回看 `/json/version` 的 User-Agent。
-   这样不会把别的 Electron 应用（VS Code、微信开发者工具之类）误认成 Typora 然后关掉。
-
-也就是说：**不反编译、不修改 Typora 二进制、不碰授权校验**，只是借用它自己的调试接口点菜单。
-即便如此，调用未公开接口仍可能与你所在地区的法律或 Typora EULA 的理解有出入，
-以及随时可能被 Typora 的下一个版本改掉。介意的话请只用 Typora 自带的导出。
-
-## 数据与隐私
-
-- 程序**不联网**，不上传任何文档；全部处理都在本机完成。
-- 运行日志与报告写在 `%LOCALAPPDATA%\TyporaBatchExportRS\logs`。
-- 改过 Typora 配置的话，备份就放在 `%APPDATA%\Typora\conf\` 下，文件名见上。
+---
 
 ## 构建（Windows / MSVC）
 
-```bash
-# 需要：Rust stable (msvc toolchain) + Visual Studio Build Tools + Windows SDK
-cargo build --release
+PowerShell 原生一键脚本（自动探测最新 MSVC 工具链与 Windows SDK，无需手动跑 `vcvars64.bat`）：
+
+```powershell
+# 运行全部单元测试
+.\build.ps1 test
+
+# 构建发布版单文件 exe（产物位于 target\release\typora_batch.exe）
+.\build.ps1 build --release
+
+# 一键打包免安装分发目录与 ZIP（产物位于 dist\）
+.\package.ps1
 ```
 
-`build.sh` 是可选的小工具：自己找 MSVC 工具链和 Windows SDK 并拼好 `LIB` / `INCLUDE`，
-适合 `vcvars64.bat` 跑不起来（比如安全策略拦了它内部的 `reg.exe`）的机器：
+亦保留 Git Bash 脚本：`./build.sh build --release`。
 
-```bash
-./build.sh build --release
-```
+---
 
-它还会顺手把本机路径重映射掉（`--remap-path-prefix`）：依赖里的 panic 信息会把
-`C://Users//<你>//.cargo//...` 这类绝对路径原样写进 exe，不处理的话发布二进制等于公开你的用户名。
+## 命令行用法
 
-图标资源：`app.ico` + `app.rc` + `app64.rgba`（窗口图标），由 `build.rs` 调 SDK 的 `rc.exe` 编译成 `.res` 再链接进 exe。
+```powershell
+# 查看完整帮助
+typora_batch.exe --cli --help
 
-## 命令行
+# 检查 GitHub 最新 Release 更新
+typora_batch.exe --cli --check-update [--repo Warm-H/md-batch-export]
 
-```bash
-# 导出（默认 PDF + HTML）
-typora_batch.exe --cli --folder "D:\docs" --pdf --html
-#   --no-recursive  --no-skip  --no-strict  --dry-run  --typora "路径"
+# 导出（默认 PDF + HTML；可附加 --out-dir / --exclude / --html-plain / --image / --docx / --dry-run / --json-report / --kill-typora）
+typora_batch.exe --cli --folder "D:\docs" --pdf --html --exclude "drafts,tmp*" --json-report
 
-# 整理 / 检查
-typora_batch.exe --cli --organize pdf    --folder "D:\docs"
-typora_batch.exe --cli --organize html   --folder "D:\docs" [--drop-nonweb] [--link]
+# 整理与检查
+typora_batch.exe --cli --organize mdimg  --folder "D:\docs"
+typora_batch.exe --cli --organize pdf    --folder "D:\docs" [--link] [--clean-stale]
+typora_batch.exe --cli --organize html   --folder "D:\docs" [--drop-nonweb] [--link] [--clean-stale]
 typora_batch.exe --cli --organize dates  --folder "D:\docs"
-typora_batch.exe --cli --organize fiximg --folder "D:\docs" [--dry-run]   # 不加 --dry-run 才会改文件
+typora_batch.exe --cli --organize fiximg --folder "D:\docs" [--dry-run]
 ```
 
 ## 许可
 
-- 本仓库代码：**MIT**，见 [LICENSE](LICENSE)。
-- 静态链接的第三方 crate（eframe/egui、serde、chrono、regex、rfd、windows-sys 等，均为 MIT / Apache-2.0 等宽松许可）
-  见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
-- **字体**：egui 的默认字体包 `epaint_default_fonts` 会把 Ubuntu-Light、NotoEmoji、Hack、emoji-icon-font
-  静态编进 exe。因此 `THIRD_PARTY_LICENSES.md` 文末附了 SIL OFL 1.1、Ubuntu Font Licence 1.0、
-  Hack（MIT + Bitstream Vera）、emoji-icon-font（MIT）的许可证全文——**分发编译好的 exe 时请连同该文件一起提供**，
-  这是 OFL/UFL 的保留声明要求。
-
-## 商标
-
-"Typora" 是 Typora 开发方的商标。本项目仅在**说明用途**（"用于 Typora 的批量导出工具"）范围内提及该名称，
-不使用其 Logo 作为项目标识（图标是自己画的橙色圆角方块 + 白色字母 T），也不表示任何官方关联。
-如商标持有人认为仓库名造成混淆，可随时改名。
+代码遵循 **MIT** 协议（见 [LICENSE](LICENSE)）；分发编译产物时请随附 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。

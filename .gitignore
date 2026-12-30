@@ -1,4 +1,8 @@
 /target
+/dist
+*.exe
+*.zip
+*.log
 **/*.rs.bk
 *.pdb
 

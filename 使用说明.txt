@@ -1,0 +1,29 @@
+Markdown 批量导出（Typora 版 · 非官方 v3.1）使用说明
+======================================================
+
+【重要提示】
+1. 本工具为第三方个人开源工具，与 Typora 官方无关，不包含 Typora 本体或授权码；
+   请先自行安装并激活正版 Typora（https://typora.io）。
+2. 开始导出前请先保存 Typora 中正在编辑的文档。工具仅在导出期间临时向
+   %APPDATA%\Typora\conf\conf.user.json 写入本地调试端口，任务结束或退出时自动还原。
+3. 转发或分发本程序时，请务必连同 LICENSE 与 THIRD_PARTY_LICENSES.md 一起提供。
+
+【快速开始（图形界面）】
+1. 双击「Markdown批量导出Typora版.exe」。
+2. 把需要导出的文件夹直接拖进窗口，或点「浏览…」选择素材目录。
+   - 程序会自动从注册表和常见目录探测本机 Typora.exe。
+   - 输出目录留空则默认导出到每个 .md 文件同目录；也可指定独立输出根目录。
+   - 默认自动跳过 .git / node_modules / .obsidian / 整理报告 等目录，可在「排除目录」继续补充。
+3. 先点「预扫描预览」可不启动 Typora 直接查看待导出数量；确认后点「开始导出」。
+4. 导出前可在「检查」页运行「Markdown 断图离线预检」，提前找出缺失图片的文档。
+5. 导出完成后可在「整理」页生成纯 PDF（传网盘）或纯 HTML（传官网）版本，支持增量更新、
+   同盘硬链接省空间与陈旧文件镜像清理。
+
+【命令行示例】
+  Markdown批量导出Typora版.exe --cli --help
+  Markdown批量导出Typora版.exe --cli --folder "D:\docs" --pdf --html --json-report
+  Markdown批量导出Typora版.exe --cli --organize mdimg  --folder "D:\docs"
+  Markdown批量导出Typora版.exe --cli --organize dates  --folder "D:\docs"
+  Markdown批量导出Typora版.exe --cli --organize fiximg --folder "D:\docs" --dry-run
+  Markdown批量导出Typora版.exe --cli --organize pdf    --folder "D:\docs" --link --clean-stale
+  Markdown批量导出Typora版.exe --cli --organize html   --folder "D:\docs" --drop-nonweb --link
