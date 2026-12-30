@@ -123,6 +123,37 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                             check(
                                 ui,
                                 &p,
+                                &mut app.cfg.convert_webp,
+                                "图片转 WebP 压缩（仅作用于输出目录，自动改写 HTML 引用，跳过 GIF/SVG）",
+                            );
+                        });
+                    });
+                    if app.cfg.convert_webp {
+                        ui.horizontal(|ui| {
+                            ui.add_space(24.0);
+                            ui.label(
+                                RichText::new("压缩质量")
+                                    .size(12.5)
+                                    .color(p.muted),
+                            );
+                            ui.add_enabled(
+                                !app.running,
+                                egui::Slider::new(&mut app.cfg.webp_quality, 50..=95)
+                                    .clamping(egui::SliderClamping::Always),
+                            );
+                            ui.label(
+                                RichText::new("（推荐 80~85，兼顾清晰度与体积）")
+                                    .size(12.0)
+                                    .color(p.muted),
+                            );
+                        });
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_enabled_ui(!app.running, |ui| {
+                            check(
+                                ui,
+                                &p,
                                 &mut app.cfg.link,
                                 "同盘优先使用硬链接",
                             );

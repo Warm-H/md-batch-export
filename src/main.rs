@@ -10,6 +10,7 @@ mod typora;
 mod ui;
 mod updater;
 mod util;
+mod webp_conv;
 
 use eframe::egui;
 use ui::win32::{attach_parent_console, say_box, single_instance};

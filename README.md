@@ -1,4 +1,4 @@
-# Markdown 批量导出（Typora 版 · 非官方 v3.1 重构优化版）
+# Markdown 批量导出（Typora 版 · 非官方 v3.2 重构优化版）
 
 基于 [Warm-H/md-batch-export](https://github.com/Warm-H/md-batch-export) 全面重构与深度优化的 Rust 原生桌面 & 命令行工具：借助本机已授权安装的 **Typora** 批量导出 Markdown 为 PDF / HTML / 无样式 HTML / PNG / Word(DOCX)，并提供增量整理、日期一致性检测与 HTML 图片路径修复功能。
 
@@ -37,7 +37,8 @@
 - **GUI 预扫描预览与实时文件显示**：一键「预扫描预览」即时展示缺失/残缺/过期统计；导出中状态栏与右侧面板实时展示当前处理的文档路径与预计剩余时间。
 - **GitHub Releases 加速源在线检查更新与一键就地更新**：基于 Windows 原生 WinHTTP（自动兼容系统代理、零额外 TLS 依赖），内置国内多加速源自动轮询与故障转移（`ghfast.top` / `gh-proxy.com` / `ghproxy.net` / `gh.llkk.cc`，支持自定义加速源或直连）；优先通过加速源拉取 Release 内置 `latest.json`（免 GitHub API 限流）并内置纯 Rust SHA-256 校验，保障下载安全可靠；配套 `.github/workflows/release.yml` 推送 `v*` 标签自动构建发布。
 - **结构化 JSON 报告与一键分发打包**：CLI 支持 `--json-report` 输出 JSON 报告；提供 `.\package.ps1` 一键生成免安装分发目录与 ZIP 压缩包。
-- **一键闭环重试与重导**：导出结果页支持「仅重试失败项」；日期检测结果页支持「一键重导过期文档」；整理模式新增「清理目标目录陈旧文件（镜像同步）」。
+- **官网纯 HTML 版图片自动转 WebP 压缩**：整理纯 HTML 版时可选将 PNG / JPG / BMP / TIFF 自动多线程压缩为 WebP（默认质量 82，智能体积保护，自动跳过 GIF/SVG/ICO），并同步改写输出目录内所有 HTML 的图片引用（不改动源目录），大幅缩减官网上传体积。
+- **一键闭环重试与重导**：导出结果页支持「仅重试失败项」；日期检测结果页支持「一键重导过期文档」；整理模式新增「清理目标目录陈旧文件（镜像同步）」与「删除不含 HTML 的文件夹」。
 - **深浅双主题 & 增强日志页**：侧边栏一键切换暖白浅色 / 石墨深色主题；日志页支持分级着色、实时关键词过滤、仅看警告/错误开关及一键复制全部。
 
 ---
@@ -104,7 +105,7 @@ typora_batch.exe --cli --folder "D:\docs" --pdf --html --exclude "drafts,tmp*" -
 # 整理与检查
 typora_batch.exe --cli --organize mdimg  --folder "D:\docs"
 typora_batch.exe --cli --organize pdf    --folder "D:\docs" [--link] [--clean-stale]
-typora_batch.exe --cli --organize html   --folder "D:\docs" [--drop-nonweb] [--prune-no-html] [--link] [--clean-stale]
+typora_batch.exe --cli --organize html   --folder "D:\docs" [--drop-nonweb] [--prune-no-html] [--webp] [--webp-quality 82] [--link] [--clean-stale]
 typora_batch.exe --cli --organize dates  --folder "D:\docs"
 typora_batch.exe --cli --organize fiximg --folder "D:\docs" [--dry-run]
 ```

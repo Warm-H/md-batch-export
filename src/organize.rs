@@ -72,6 +72,10 @@ pub struct Cfg {
     pub clean_stale: bool,
     /// HTML 模式：若输出目录中某文件夹（含其全部子文件夹）下无任何 HTML，则删除该文件夹（保留被 HTML 引用的资源子目录）
     pub prune_no_html_dirs: bool,
+    /// HTML 模式：自动将 PNG/JPG/BMP/TIFF 图片转为 WebP 压缩并同步改写 HTML 引用
+    pub convert_webp: bool,
+    /// WebP 有损压缩质量（10~100，推荐 82）
+    pub webp_quality: u8,
     /// 图片检查：只检测不改
     pub dry: bool,
 }
@@ -84,6 +88,10 @@ pub struct Summary {
     pub removed: usize,
     pub cleaned: usize,
     pub pruned_dirs: usize,
+    pub webp_converted: usize,
+    pub webp_src_bytes: u64,
+    pub webp_out_bytes: u64,
+    pub webp_html_refs: usize,
     pub total: usize,
     pub bytes: u64,
     pub fails: Vec<(String, String)>,
@@ -127,6 +135,14 @@ impl Summary {
         }
         if self.pruned_dirs > 0 {
             s.push_str(&format!(" · 删无HTML目录 {}", self.pruned_dirs));
+        }
+        if self.webp_converted > 0 {
+            let saved = self.webp_src_bytes.saturating_sub(self.webp_out_bytes);
+            s.push_str(&format!(
+                " · WebP {} 张(省 {})",
+                self.webp_converted,
+                format_bytes(saved)
+            ));
         }
         s.push_str(&format!(" · 耗时 {}", hms(self.elapsed)));
         s
@@ -747,16 +763,261 @@ pub fn run(cfg: Cfg, cancel: Arc<AtomicBool>, emit: Emit) {
             }
             s.total = keep.len();
             s.removed = skip.len();
-            let expected: HashSet<String> = keep.iter().map(|(_, r)| r.to_lowercase()).collect();
-            let (copied, b, n_copy, n_same, n_link, f, cancelled) =
-                copy_batch_parallel(&keep, &out, cfg.link, &cancel, &log, &emit);
-            s.copied = copied;
-            bytes = b;
-            s.n_copy = n_copy;
-            s.n_same = n_same;
-            s.n_link = n_link;
-            fails = f;
-            s.cancelled = cancelled;
+
+            let expected: HashSet<String>;
+            if cfg.convert_webp && !keep.is_empty() {
+                let quality = if cfg.webp_quality == 0 {
+                    82
+                } else {
+                    cfg.webp_quality.clamp(10, 100)
+                };
+                let webp_plan = crate::webp_conv::plan_webp_targets(&keep);
+                log(&format!(
+                    "已开启 WebP 图片压缩（质量 {}）：计划评估 {} 张光栅图片（自动跳过 GIF/SVG/ICO/WebP）",
+                    quality,
+                    webp_plan.len()
+                ));
+
+                let total = keep.len();
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(2, 8);
+                let next_idx = AtomicUsize::new(0);
+                let done_cnt = AtomicUsize::new(0);
+                let out_abs = absolute(&out);
+                let agg_lock = Mutex::new((
+                    0usize,
+                    0u64,
+                    0usize,
+                    0usize,
+                    0usize,
+                    0usize,
+                    0u64,
+                    0u64,
+                    Vec::<(String, String)>::new(),
+                    HashSet::<String>::with_capacity(total),
+                    std::collections::HashMap::<String, String>::new(),
+                ));
+
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        scope.spawn(|| {
+                            let mut l_copied = 0usize;
+                            let mut l_bytes = 0u64;
+                            let mut l_copy = 0usize;
+                            let mut l_same = 0usize;
+                            let mut l_link = 0usize;
+                            let mut l_webp = 0usize;
+                            let mut l_wsrc = 0u64;
+                            let mut l_wout = 0u64;
+                            let mut l_fails: Vec<(String, String)> = Vec::new();
+                            let mut l_expected: Vec<String> = Vec::new();
+                            let mut l_conv_map: Vec<(String, String)> = Vec::new();
+
+                            loop {
+                                if cancel.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if idx >= total {
+                                    break;
+                                }
+                                let (src, rel) = &keep[idx];
+                                let rel_low = rel.to_lowercase();
+                                if let Some(webp_rel) = webp_plan.get(&rel_low) {
+                                    let dst_webp = out.join(webp_rel);
+                                    let dst_orig = out.join(rel);
+                                    match crate::webp_conv::convert_image_to_webp(
+                                        src, &dst_webp, &dst_orig, quality,
+                                    ) {
+                                        Ok(crate::webp_conv::ConvertOutcome::Converted {
+                                            src_bytes,
+                                            webp_bytes,
+                                        }) => {
+                                            l_bytes += webp_bytes;
+                                            l_copied += 1;
+                                            l_copy += 1;
+                                            l_webp += 1;
+                                            l_wsrc += src_bytes;
+                                            l_wout += webp_bytes;
+                                            l_expected.push(webp_rel.to_lowercase());
+                                            let orig_key = norm_key(
+                                                &absolute(&out_abs.join(rel)).to_string_lossy(),
+                                            );
+                                            let new_fname = Path::new(webp_rel)
+                                                .file_name()
+                                                .map(|x| x.to_string_lossy().to_string())
+                                                .unwrap_or_default();
+                                            l_conv_map.push((orig_key, new_fname));
+                                        }
+                                        Ok(crate::webp_conv::ConvertOutcome::SkippedSame {
+                                            src_bytes,
+                                            webp_bytes,
+                                        }) => {
+                                            l_bytes += webp_bytes;
+                                            l_copied += 1;
+                                            l_same += 1;
+                                            l_webp += 1;
+                                            l_wsrc += src_bytes;
+                                            l_wout += webp_bytes;
+                                            l_expected.push(webp_rel.to_lowercase());
+                                            let orig_key = norm_key(
+                                                &absolute(&out_abs.join(rel)).to_string_lossy(),
+                                            );
+                                            let new_fname = Path::new(webp_rel)
+                                                .file_name()
+                                                .map(|x| x.to_string_lossy().to_string())
+                                                .unwrap_or_default();
+                                            l_conv_map.push((orig_key, new_fname));
+                                        }
+                                        Ok(crate::webp_conv::ConvertOutcome::KeptOriginal)
+                                        | Err(_) => {
+                                            let (sz, how) = copy_one(
+                                                src,
+                                                &dst_orig,
+                                                cfg.link,
+                                                &mut l_fails,
+                                                &log,
+                                            );
+                                            l_bytes += sz;
+                                            l_copied += 1;
+                                            match how {
+                                                "copy" => l_copy += 1,
+                                                "same" => l_same += 1,
+                                                "link" => l_link += 1,
+                                                _ => {}
+                                            }
+                                            l_expected.push(rel_low);
+                                        }
+                                    }
+                                } else {
+                                    let (sz, how) =
+                                        copy_one(src, &out.join(rel), cfg.link, &mut l_fails, &log);
+                                    l_bytes += sz;
+                                    l_copied += 1;
+                                    match how {
+                                        "copy" => l_copy += 1,
+                                        "same" => l_same += 1,
+                                        "link" => l_link += 1,
+                                        _ => {}
+                                    }
+                                    l_expected.push(rel_low);
+                                }
+
+                                let d = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                                if d == total || d % 4 == 0 {
+                                    emit(Event::Prog(d, total));
+                                }
+                                if d % 100 == 0 {
+                                    log(&format!("  已处理 {}/{}", d, total));
+                                }
+                            }
+
+                            let mut g = agg_lock.lock().unwrap();
+                            g.0 += l_copied;
+                            g.1 += l_bytes;
+                            g.2 += l_copy;
+                            g.3 += l_same;
+                            g.4 += l_link;
+                            g.5 += l_webp;
+                            g.6 += l_wsrc;
+                            g.7 += l_wout;
+                            g.8.extend(l_fails);
+                            g.9.extend(l_expected);
+                            for (k, v) in l_conv_map {
+                                g.10.insert(k, v);
+                            }
+                        });
+                    }
+                });
+
+                let (
+                    copied,
+                    b,
+                    n_copy,
+                    n_same,
+                    n_link,
+                    w_cnt,
+                    w_src,
+                    w_out,
+                    f,
+                    exp,
+                    converted_abs_map,
+                ) = agg_lock.into_inner().unwrap();
+                s.copied = copied;
+                bytes = b;
+                s.n_copy = n_copy;
+                s.n_same = n_same;
+                s.n_link = n_link;
+                s.webp_converted = w_cnt;
+                s.webp_src_bytes = w_src;
+                s.webp_out_bytes = w_out;
+                fails = f;
+                expected = exp;
+                s.cancelled = cancel.load(Ordering::SeqCst);
+
+                if !s.cancelled && !converted_abs_map.is_empty() && out.is_dir() {
+                    let htmls: Vec<PathBuf> = walk(&out_abs.to_string_lossy())
+                        .into_iter()
+                        .filter(|(p, _)| matches!(ext_of(p).as_str(), "html" | "htm"))
+                        .map(|(p, _)| p)
+                        .collect();
+                    let ref_total = AtomicUsize::new(0);
+                    let next_h = AtomicUsize::new(0);
+                    let h_workers = workers.min(htmls.len().max(1));
+                    std::thread::scope(|scope| {
+                        for _ in 0..h_workers {
+                            scope.spawn(|| loop {
+                                if cancel.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                let idx = next_h.fetch_add(1, Ordering::Relaxed);
+                                if idx >= htmls.len() {
+                                    break;
+                                }
+                                if let Ok(n) = crate::webp_conv::rewrite_html_file(
+                                    &htmls[idx],
+                                    &out_abs,
+                                    &converted_abs_map,
+                                ) {
+                                    ref_total.fetch_add(n, Ordering::Relaxed);
+                                }
+                            });
+                        }
+                    });
+                    s.webp_html_refs = ref_total.load(Ordering::Relaxed);
+                }
+
+                if s.webp_converted > 0 {
+                    let saved = s.webp_src_bytes.saturating_sub(s.webp_out_bytes);
+                    let pct = if s.webp_src_bytes > 0 {
+                        (saved as f64 / s.webp_src_bytes as f64) * 100.0
+                    } else {
+                        0.0
+                    };
+                    log(&format!(
+                        "WebP 图片压缩：{} 张（原 {} → {}，节省 {} / {:.1}%），同步改写 HTML 引用 {} 处",
+                        s.webp_converted,
+                        format_bytes(s.webp_src_bytes),
+                        format_bytes(s.webp_out_bytes),
+                        format_bytes(saved),
+                        pct,
+                        s.webp_html_refs
+                    ));
+                }
+            } else {
+                expected = keep.iter().map(|(_, r)| r.to_lowercase()).collect();
+                let (copied, b, n_copy, n_same, n_link, f, cancelled) =
+                    copy_batch_parallel(&keep, &out, cfg.link, &cancel, &log, &emit);
+                s.copied = copied;
+                bytes = b;
+                s.n_copy = n_copy;
+                s.n_same = n_same;
+                s.n_link = n_link;
+                fails = f;
+                s.cancelled = cancelled;
+            }
             if s.cancelled {
                 log("已取消");
             }
@@ -818,6 +1079,8 @@ mod tests {
                 link: false,
                 clean_stale: true,
                 prune_no_html_dirs: false,
+                convert_webp: false,
+                webp_quality: 82,
                 dry: false,
             },
             Arc::new(AtomicBool::new(false)),
@@ -874,6 +1137,8 @@ mod tests {
                 link: false,
                 clean_stale: false,
                 prune_no_html_dirs: true,
+                convert_webp: false,
+                webp_quality: 82,
                 dry: false,
             },
             Arc::new(AtomicBool::new(false)),
@@ -890,6 +1155,65 @@ mod tests {
         assert!(out_dir.join("chapter1/section1/index.assets/pic.png").is_file());
         assert!(!out_dir.join("chapter1/orphan_sub").exists());
         assert!(!out_dir.join("video_only").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn organize_html_converts_images_to_webp_and_keeps_referenced_assets() {
+        let root = std::env::temp_dir().join(format!("typora_batch_org_webp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("docs");
+        fs::create_dir_all(src.join("post/post.assets")).unwrap();
+
+        let mut img = image::RgbaImage::new(256, 256);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgba([
+                ((x * 5) % 256) as u8,
+                ((y * 3) % 256) as u8,
+                ((x + y) % 256) as u8,
+                255,
+            ]);
+        }
+        img.save(src.join("post/post.assets/shot.png")).unwrap();
+        fs::write(
+            src.join("post/index.html"),
+            "<!doctype html><html><body><img src=\"post.assets/shot.png\"></body></html>",
+        )
+        .unwrap();
+
+        let out_dir = root.join("docs-纯HTML版本上传官网");
+        let done: Arc<Mutex<Option<Summary>>> = Arc::new(Mutex::new(None));
+        let done2 = done.clone();
+        run(
+            Cfg {
+                src: src.to_string_lossy().to_string(),
+                product: "docs".into(),
+                mode: Mode::Html,
+                drop_nonweb: false,
+                link: false,
+                clean_stale: true,
+                prune_no_html_dirs: true,
+                convert_webp: true,
+                webp_quality: 80,
+                dry: false,
+            },
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(move |ev| {
+                if let Event::Done(s) = ev {
+                    *done2.lock().unwrap() = Some(*s);
+                }
+            }),
+        );
+
+        let s = done.lock().unwrap().clone().unwrap();
+        assert_eq!(s.webp_converted, 1);
+        assert!(s.webp_out_bytes < s.webp_src_bytes);
+        assert_eq!(s.webp_html_refs, 1);
+        assert!(out_dir.join("post/post.assets/shot.webp").is_file());
+        assert!(!out_dir.join("post/post.assets/shot.png").exists());
+        let html = fs::read_to_string(out_dir.join("post/index.html")).unwrap();
+        assert!(html.contains("post.assets/shot.webp"), "{}", html);
 
         let _ = fs::remove_dir_all(&root);
     }

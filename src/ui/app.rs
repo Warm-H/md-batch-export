@@ -428,6 +428,8 @@ impl App {
             link: self.cfg.link,
             clean_stale: self.cfg.clean_stale,
             prune_no_html_dirs: self.cfg.prune_no_html_dirs,
+            convert_webp: self.cfg.convert_webp,
+            webp_quality: self.cfg.webp_quality,
             dry: self.dry_img,
         };
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -1118,6 +1120,16 @@ impl App {
                         }
                         if s.pruned_dirs > 0 {
                             kv(ui, &p, "删无HTML目录", &s.pruned_dirs.to_string(), p.warn);
+                        }
+                        if s.webp_converted > 0 {
+                            let saved = s.webp_src_bytes.saturating_sub(s.webp_out_bytes);
+                            kv(
+                                ui,
+                                &p,
+                                "WebP 压缩",
+                                &format!("{} 张（省 {}）", s.webp_converted, format_bytes(saved)),
+                                p.ok,
+                            );
                         }
                         kv(ui, &p, "体积", &format_bytes(s.bytes), p.soft);
                     }

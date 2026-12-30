@@ -55,6 +55,8 @@ pub fn print_help() {
     println!("  --product <名称>     输出目录前缀产品名（默认取源文件夹名）");
     println!("  --drop-nonweb        [html] 额外过滤压缩包/数据库/办公文档等非网页文件");
     println!("  --prune-no-html      [html] 删除无 HTML（含全部子文件夹均无 HTML）的目录");
+    println!("  --webp               [html] 将 PNG/JPG/BMP/TIFF 压缩转为 WebP 并同步改写 HTML 引用");
+    println!("  --webp-quality <N>   [html] WebP 压缩质量（10~100，默认 82）");
     println!("  --link               [pdf/html] 同盘优先使用硬链接省空间");
     println!("  --clean-stale        [pdf/html] 清理目标目录中源目录已删除的陈旧文件");
     println!("  --dry-run            [fiximg] 只检测图片路径不改写 HTML");
@@ -251,6 +253,11 @@ fn run_org(args: &[String], mode_s: &str, cancel: Arc<AtomicBool>) -> i32 {
         println!("[cli] {} · 源 {} · 输出 {}", mode.tag(), src, out.display());
     }
 
+    let webp_quality = get_opt(args, "--webp-quality")
+        .and_then(|v| v.parse::<u8>().ok())
+        .unwrap_or(82)
+        .clamp(10, 100);
+
     let cfg = organize::Cfg {
         src,
         product,
@@ -259,6 +266,8 @@ fn run_org(args: &[String], mode_s: &str, cancel: Arc<AtomicBool>) -> i32 {
         link: has_flag(args, "--link"),
         clean_stale: has_flag(args, "--clean-stale"),
         prune_no_html_dirs: has_flag(args, "--prune-no-html"),
+        convert_webp: has_flag(args, "--webp"),
+        webp_quality,
         dry: has_flag(args, "--dry-run"),
     };
 

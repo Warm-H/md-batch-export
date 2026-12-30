@@ -84,6 +84,10 @@ fn default_update_mirror() -> String {
     crate::updater::DEFAULT_UPDATE_MIRROR.to_string()
 }
 
+fn default_webp_quality() -> u8 {
+    82
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -114,6 +118,12 @@ pub struct AppConfig {
     /// 纯 HTML 整理：若文件夹（含其全部子文件夹）下无 HTML，则删除该文件夹
     #[serde(default = "default_true")]
     pub prune_no_html_dirs: bool,
+    /// 纯 HTML 整理：自动将 PNG/JPG/BMP/TIFF 转为 WebP 压缩并同步更新 HTML 引用
+    #[serde(default = "default_true")]
+    pub convert_webp: bool,
+    /// WebP 压缩质量（10~100，默认 82）
+    #[serde(default = "default_webp_quality")]
+    pub webp_quality: u8,
     /// Typora 在跑（且未开调试端口）时允许自动关闭重启
     pub kill_ok: bool,
     /// 深色主题
@@ -149,6 +159,8 @@ impl Default for AppConfig {
             link: false,
             clean_stale: false,
             prune_no_html_dirs: true,
+            convert_webp: true,
+            webp_quality: 82,
             kill_ok: false,
             dark_mode: false,
             update_repo: default_update_repo(),
