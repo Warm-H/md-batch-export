@@ -1,10 +1,11 @@
 //! 整理：生成纯 PDF 版（传网盘）与纯 HTML 版（传官网），含增量跳过、硬链接与可选陈旧文件清理。
 use crate::util::*;
+use regex::Regex;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 pub const VIDEO_EXT: &[&str] = &[
@@ -69,6 +70,8 @@ pub struct Cfg {
     pub link: bool,
     /// 镜像清理：删除输出目录中源目录已不再保留的陈旧文件
     pub clean_stale: bool,
+    /// HTML 模式：若输出目录中某文件夹（含其全部子文件夹）下无任何 HTML，则删除该文件夹（保留被 HTML 引用的资源子目录）
+    pub prune_no_html_dirs: bool,
     /// 图片检查：只检测不改
     pub dry: bool,
 }
@@ -80,6 +83,7 @@ pub struct Summary {
     pub copied: usize,
     pub removed: usize,
     pub cleaned: usize,
+    pub pruned_dirs: usize,
     pub total: usize,
     pub bytes: u64,
     pub fails: Vec<(String, String)>,
@@ -120,6 +124,9 @@ impl Summary {
         ));
         if self.cleaned > 0 {
             s.push_str(&format!(" · 清理陈旧 {}", self.cleaned));
+        }
+        if self.pruned_dirs > 0 {
+            s.push_str(&format!(" · 删无HTML目录 {}", self.pruned_dirs));
         }
         s.push_str(&format!(" · 耗时 {}", hms(self.elapsed)));
         s
@@ -291,6 +298,170 @@ fn prune_empty_dirs(dir: &Path, remove_self: bool) -> bool {
         let _ = fs::remove_dir(dir);
     }
     empty
+}
+
+fn re_html_ref() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?:\b(?:src|href|poster|data-src|data-original)\s*=\s*(?:"([^"]*)"|'([^']*)')|url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"']*))\s*\))"#,
+        )
+        .unwrap()
+    })
+}
+
+fn pct_decode_simple(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let h = |c: u8| match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'a'..=b'f' => Some(c - b'a' + 10),
+                b'A'..=b'F' => Some(c - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(x), Some(y)) = (h(b[i + 1]), h(b[i + 2])) {
+                out.push(x * 16 + y);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn mark_ancestors(keep_dirs: &mut HashSet<String>, mut dir: &Path, root_abs: &Path) {
+    let root_key = norm_key(&root_abs.to_string_lossy());
+    loop {
+        let cur = absolute(dir);
+        let key = norm_key(&cur.to_string_lossy());
+        keep_dirs.insert(key.clone());
+        if key == root_key {
+            break;
+        }
+        match dir.parent() {
+            Some(par) if !par.as_os_str().is_empty() && par != dir => dir = par,
+            _ => break,
+        }
+    }
+}
+
+/// 删除输出目录中「本身及其全部子文件夹下均无 `.html`/`.htm`」的文件夹。
+/// 若某个无 HTML 的资源子目录（例如 `doc.assets/` 或 `images/`）正被其他 HTML 引用，则自动保护保留。
+fn prune_dirs_without_html(out_dir: &Path, log: &Logger) -> usize {
+    if !out_dir.is_dir() {
+        return 0;
+    }
+    let root_abs = absolute(out_dir);
+    let root_key = norm_key(&root_abs.to_string_lossy());
+    let mut keep_dirs: HashSet<String> = HashSet::new();
+    keep_dirs.insert(root_key.clone());
+
+    let files = walk(&root_abs.to_string_lossy());
+    let html_files: Vec<PathBuf> = files
+        .into_iter()
+        .filter(|(p, _)| matches!(ext_of(p).as_str(), "html" | "htm"))
+        .map(|(p, _)| p)
+        .collect();
+
+    for html in &html_files {
+        if let Some(par) = html.parent() {
+            mark_ancestors(&mut keep_dirs, par, &root_abs);
+            // 扫描该 HTML 引用的本地相对资源，保护其所在的资源子目录（如 *.assets / images）
+            if let Ok(text) = fs::read_to_string(html) {
+                for cap in re_html_ref().captures_iter(&text) {
+                    let Some(m) = cap
+                        .get(1)
+                        .or_else(|| cap.get(2))
+                        .or_else(|| cap.get(3))
+                        .or_else(|| cap.get(4))
+                        .or_else(|| cap.get(5))
+                    else {
+                        continue;
+                    };
+                    let val = m.as_str().trim();
+                    let low = val.to_lowercase();
+                    if val.is_empty()
+                        || low.starts_with("http://")
+                        || low.starts_with("https://")
+                        || low.starts_with("data:")
+                        || low.starts_with("//")
+                        || low.starts_with('#')
+                        || low.starts_with("mailto:")
+                        || low.starts_with("javascript:")
+                        || low.starts_with("file:")
+                    {
+                        continue;
+                    }
+                    let clean = val
+                        .split('?')
+                        .next()
+                        .unwrap_or(val)
+                        .split('#')
+                        .next()
+                        .unwrap_or(val);
+                    let decoded = pct_decode_simple(clean).replace('/', "\\");
+                    let target = if decoded.starts_with('\\') {
+                        absolute(&root_abs.join(decoded.trim_start_matches('\\')))
+                    } else {
+                        absolute(&par.join(decoded))
+                    };
+                    if target.exists() && norm_key(&target.to_string_lossy()).starts_with(&root_key)
+                    {
+                        let target_dir = if target.is_dir() {
+                            target.as_path()
+                        } else {
+                            target.parent().unwrap_or(par)
+                        };
+                        mark_ancestors(&mut keep_dirs, target_dir, &root_abs);
+                    }
+                }
+            }
+        }
+    }
+
+    fn sweep(dir: &Path, root_abs: &Path, keep_dirs: &HashSet<String>, log: &Logger) -> usize {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        let mut pruned = 0usize;
+        for p in entries {
+            if !p.is_dir() {
+                continue;
+            }
+            let key = norm_key(&absolute(&p).to_string_lossy());
+            if !keep_dirs.contains(&key) {
+                let rel = p
+                    .strip_prefix(root_abs)
+                    .map(|x| x.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| p.to_string_lossy().to_string());
+                match fs::remove_dir_all(&p) {
+                    Ok(_) => {
+                        pruned += 1;
+                        log(&format!("  已删除无 HTML 文件夹：{}", rel));
+                    }
+                    Err(e) => {
+                        log(&format!("  删除文件夹失败：{} ← {}", rel, e));
+                    }
+                }
+            } else {
+                pruned += sweep(&p, root_abs, keep_dirs, log);
+            }
+        }
+        pruned
+    }
+
+    let pruned = sweep(&root_abs, &root_abs, &keep_dirs, log);
+    if pruned > 0 {
+        log(&format!("已清理 {} 个不含 HTML 的文件夹", pruned));
+    }
+    pruned
 }
 
 /// 并发批量复制/硬链接（文件数 >= 16 时自动启用 4 线程 I/O 池）
@@ -592,12 +763,16 @@ pub fn run(cfg: Cfg, cancel: Arc<AtomicBool>, emit: Emit) {
             if !s.cancelled && cfg.clean_stale && out.is_dir() {
                 s.cleaned = cleanup_stale_files(&out, &expected, &log);
             }
+            if !s.cancelled && cfg.prune_no_html_dirs && out.is_dir() {
+                s.pruned_dirs = prune_dirs_without_html(&out, &log);
+            }
             if s.total > 0 {
                 log(&format!(
-                    "HTML 整理完成：保留 {} 个文件，{}，过滤 {} 个，失败 {}（新建 {} / 未变化跳过 {} / 硬链接 {}）",
+                    "HTML 整理完成：保留 {} 个文件，{}，过滤 {} 个，删除无 HTML 目录 {} 个，失败 {}（新建 {} / 未变化跳过 {} / 硬链接 {}）",
                     s.copied,
                     format_bytes(bytes),
                     s.removed,
+                    s.pruned_dirs,
                     fails.len(),
                     s.n_copy,
                     s.n_same,
@@ -642,6 +817,7 @@ mod tests {
                 drop_nonweb: false,
                 link: false,
                 clean_stale: true,
+                prune_no_html_dirs: false,
                 dry: false,
             },
             Arc::new(AtomicBool::new(false)),
@@ -658,6 +834,62 @@ mod tests {
         assert_eq!(s.cleaned, 1);
         assert!(!out_dir.join("stale.pdf").exists());
         assert!(out_dir.join("sub/b.pdf").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn organize_html_prunes_dirs_without_html_and_keeps_referenced_assets() {
+        let root = std::env::temp_dir().join(format!("typora_batch_html_prune_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("docs");
+
+        // 1. 含嵌套 HTML 的目录：父目录本身无 html，但子目录有 html -> 保留整条路径
+        fs::create_dir_all(src.join("chapter1/section1")).unwrap();
+        fs::write(
+            src.join("chapter1/section1/index.html"),
+            "<!doctype html><html><body><img src=\"index.assets/pic.png\"></body></html>",
+        )
+        .unwrap();
+        // 2. 被 HTML 引用的资源子目录 -> 保护保留
+        fs::create_dir_all(src.join("chapter1/section1/index.assets")).unwrap();
+        fs::write(src.join("chapter1/section1/index.assets/pic.png"), b"PNG").unwrap();
+        // 3. 同级未被引用的无 HTML 子目录 -> 删除
+        fs::create_dir_all(src.join("chapter1/orphan_sub")).unwrap();
+        fs::write(src.join("chapter1/orphan_sub/unused.png"), b"PNG").unwrap();
+        // 4. 整棵子树均无 HTML（仅含图片/子目录/视频）-> 整棵删除
+        fs::create_dir_all(src.join("video_only/nested")).unwrap();
+        fs::write(src.join("video_only/demo.mp4"), b"MP4").unwrap();
+        fs::write(src.join("video_only/nested/cover.jpg"), b"JPG").unwrap();
+
+        let out_dir = root.join("docs-纯HTML版本上传官网");
+        let done: Arc<Mutex<Option<Summary>>> = Arc::new(Mutex::new(None));
+        let done2 = done.clone();
+        run(
+            Cfg {
+                src: src.to_string_lossy().to_string(),
+                product: "docs".into(),
+                mode: Mode::Html,
+                drop_nonweb: false,
+                link: false,
+                clean_stale: false,
+                prune_no_html_dirs: true,
+                dry: false,
+            },
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(move |ev| {
+                if let Event::Done(s) = ev {
+                    *done2.lock().unwrap() = Some(*s);
+                }
+            }),
+        );
+
+        let s = done.lock().unwrap().clone().unwrap();
+        assert_eq!(s.pruned_dirs, 2); // orphan_sub + video_only
+        assert!(out_dir.join("chapter1/section1/index.html").is_file());
+        assert!(out_dir.join("chapter1/section1/index.assets/pic.png").is_file());
+        assert!(!out_dir.join("chapter1/orphan_sub").exists());
+        assert!(!out_dir.join("video_only").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

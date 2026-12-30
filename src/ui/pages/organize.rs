@@ -112,6 +112,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                             check(
                                 ui,
                                 &p,
+                                &mut app.cfg.prune_no_html_dirs,
+                                "删除无 HTML 的文件夹（含子文件夹均无 HTML 时删除，保留被引用的资源目录）",
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_enabled_ui(!app.running, |ui| {
+                            check(
+                                ui,
+                                &p,
                                 &mut app.cfg.link,
                                 "同盘优先使用硬链接",
                             );

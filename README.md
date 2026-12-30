@@ -104,7 +104,7 @@ typora_batch.exe --cli --folder "D:\docs" --pdf --html --exclude "drafts,tmp*" -
 # 整理与检查
 typora_batch.exe --cli --organize mdimg  --folder "D:\docs"
 typora_batch.exe --cli --organize pdf    --folder "D:\docs" [--link] [--clean-stale]
-typora_batch.exe --cli --organize html   --folder "D:\docs" [--drop-nonweb] [--link] [--clean-stale]
+typora_batch.exe --cli --organize html   --folder "D:\docs" [--drop-nonweb] [--prune-no-html] [--link] [--clean-stale]
 typora_batch.exe --cli --organize dates  --folder "D:\docs"
 typora_batch.exe --cli --organize fiximg --folder "D:\docs" [--dry-run]
 ```

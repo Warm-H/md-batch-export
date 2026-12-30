@@ -422,6 +422,7 @@ impl App {
             drop_nonweb: self.cfg.drop_nonweb,
             link: self.cfg.link,
             clean_stale: self.cfg.clean_stale,
+            prune_no_html_dirs: self.cfg.prune_no_html_dirs,
             dry: self.dry_img,
         };
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -1086,6 +1087,9 @@ impl App {
                         kv(ui, &p, "过滤", &s.removed.to_string(), p.warn);
                         if s.cleaned > 0 {
                             kv(ui, &p, "清理陈旧", &s.cleaned.to_string(), p.warn);
+                        }
+                        if s.pruned_dirs > 0 {
+                            kv(ui, &p, "删无HTML目录", &s.pruned_dirs.to_string(), p.warn);
                         }
                         kv(ui, &p, "体积", &format_bytes(s.bytes), p.soft);
                     }

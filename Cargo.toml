@@ -1,6 +1,6 @@
 [package]
 name = "typora_batch"
-version = "3.1.0"
+version = "3.1.1"
 edition = "2021"
 description = "批量导出目录下的 Markdown 为 PDF/HTML 等格式（借助本机已授权安装的 Typora），重构优化版"
 license = "MIT"

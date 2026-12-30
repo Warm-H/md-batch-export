@@ -54,6 +54,7 @@ pub fn print_help() {
     println!("  --organize <模式>    pdf | html | dates | fiximg | mdimg");
     println!("  --product <名称>     输出目录前缀产品名（默认取源文件夹名）");
     println!("  --drop-nonweb        [html] 额外过滤压缩包/数据库/办公文档等非网页文件");
+    println!("  --prune-no-html      [html] 删除无 HTML（含全部子文件夹均无 HTML）的目录");
     println!("  --link               [pdf/html] 同盘优先使用硬链接省空间");
     println!("  --clean-stale        [pdf/html] 清理目标目录中源目录已删除的陈旧文件");
     println!("  --dry-run            [fiximg] 只检测图片路径不改写 HTML");
@@ -246,6 +247,7 @@ fn run_org(args: &[String], mode_s: &str, cancel: Arc<AtomicBool>) -> i32 {
         drop_nonweb: has_flag(args, "--drop-nonweb"),
         link: has_flag(args, "--link"),
         clean_stale: has_flag(args, "--clean-stale"),
+        prune_no_html_dirs: has_flag(args, "--prune-no-html"),
         dry: has_flag(args, "--dry-run"),
     };
 

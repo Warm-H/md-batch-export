@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 pub const APP_NAME: &str = "Markdown 批量导出（Typora 版 · 非官方）";
-pub const APP_VER: &str = "3.1 (Rust)";
+pub const APP_VER: &str = "3.1.1 (Rust)";
 
 pub type Emit = Arc<dyn Fn(Event) + Send + Sync>;
 

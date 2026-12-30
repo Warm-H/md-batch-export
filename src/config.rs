@@ -107,6 +107,9 @@ pub struct AppConfig {
     pub link: bool,
     /// 整理时清理目标目录中源目录已不存在的陈旧文件
     pub clean_stale: bool,
+    /// 纯 HTML 整理：若文件夹（含其全部子文件夹）下无 HTML，则删除该文件夹
+    #[serde(default = "default_true")]
+    pub prune_no_html_dirs: bool,
     /// Typora 在跑（且未开调试端口）时允许自动关闭重启
     pub kill_ok: bool,
     /// 深色主题
@@ -138,6 +141,7 @@ impl Default for AppConfig {
             drop_nonweb: false,
             link: false,
             clean_stale: false,
+            prune_no_html_dirs: true,
             kill_ok: false,
             dark_mode: false,
             update_repo: default_update_repo(),
